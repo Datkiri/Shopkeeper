@@ -530,7 +530,7 @@ class ItemStorage {
 		this._dpDelete(nameKey);
 		this._ramDelete(nameKey);
 		const dim = (player && player.dimension) ? player.dimension : mc.world.getDimension("overworld");
-		for (let box = 1; box <= 5; box++) {
+		for (let box = 1; box <= 10; box++) {
 			const tag = this.baseNamespace + ":" + nameKey + "#" + box;
 			try {
 				const ents = dim.getEntities({

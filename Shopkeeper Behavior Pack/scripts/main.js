@@ -49,6 +49,17 @@ function sendTitle(player, key, params = []) {
 /** RAM cache cho trade JSON — tránh đọc Dynamic Property mỗi lần */
 const _tradeRam = new Map();
 
+/** Cache getDynamicPropertyIds — tránh gọi nhiều lần trong 1 tick */
+let _dpIdsCache = null;
+let _dpIdsCacheTs = 0;
+function getCachedDpIds() {
+	const now = Date.now();
+	if (_dpIdsCache && (now - _dpIdsCacheTs) < 2000) return _dpIdsCache;
+	_dpIdsCache = (typeof mc.world.getDynamicPropertyIds === "function") ? mc.world.getDynamicPropertyIds() : [];
+	_dpIdsCacheTs = now;
+	return _dpIdsCache;
+}
+
 function loadTradeRoot(name) {
 	const cached = _tradeRam.get(name);
 	if (cached !== undefined) return cached;
@@ -1980,7 +1991,7 @@ function migrateEntitiesCommand(player) {
 }
 
 function getAllShops() {
-	const ids = (typeof mc.world.getDynamicPropertyIds === "function") ? mc.world.getDynamicPropertyIds() : [];
+	const ids = getCachedDpIds();
 	const shops = [];
 	for (const id of ids) {
 		if (typeof id !== "string" || !id.startsWith("trade:")) continue;
@@ -2428,7 +2439,7 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
  * Dùng để bảo vệ entity của shop/item còn active, không bị dọn nhầm.
  */
 function getAllActiveStorageNames() {
-	const ids = (typeof mc.world.getDynamicPropertyIds === "function") ? mc.world.getDynamicPropertyIds() : [];
+	const ids = getCachedDpIds();
 	const active = new Set();
 	for (const id of ids) {
 		if (typeof id !== "string" || !id.startsWith("trade:")) continue;
