@@ -1,0 +1,107 @@
+# ============ SHOPKEEPER TIỀN TỐ ============
+shopkeeper.prefix=§l§aShopkeeper§r |: 
+
+# ============ THÔNG BÁO ============
+shopkeeper.tag.invalid=§cTag không hợp lệ!
+shopkeeper.item.added=§aĐã thêm vật phẩm vào shop.
+shopkeeper.folder.shop.created=§aĐã tạo shop thư mục với tag: §f%s
+shopkeeper.folder.created=§aĐã tạo thư mục.
+shopkeeper.slot.empty=§cÔ trống.
+shopkeeper.trade.item.created=§aĐã tạo trade item.
+shopkeeper.delete.noitems=§cKhông có mục nào để xóa.
+shopkeeper.deleted=§aĐã xóa: %s
+shopkeeper.item.invalid=§cItem không hợp lệ.
+shopkeeper.inventory.full=§cKho đồ đầy.
+shopkeeper.craft.missing.ingredients=§cKhông đủ nguyên liệu!
+shopkeeper.craft.full.storage=§aKho đồ đầy, vật phẩm được gửi vào storage.
+shopkeeper.craft.success=§aThành công!
+shopkeeper.craft.failure=§cThất bại!
+shopkeeper.craft.all.failed=§cTất cả đều thất bại
+shopkeeper.craft.success.multiple=§aThành công §f%s§a lần
+shopkeeper.inventory.no.space=§cKhông đủ chỗ trống trong kho!
+shopkeeper.craft.amount.invalid=§aSố lượng không hợp lệ (1-%s)
+shopkeeper.ingredient.none=§cKhông có nguyên liệu để xóa.
+shopkeeper.ingredient.deleted=§aĐã xóa nguyên liệu.
+shopkeeper.sellitem.changed=§aĐã thay đổi item bán.
+shopkeeper.folder.properties.updated=§aĐã cập nhật thuộc tính.
+shopkeeper.sellitem.missing=§cItem bán không tồn tại.
+shopkeeper.value.invalid=§cGiá trị không hợp lệ!
+shopkeeper.success.rate.set=§aĐã đặt tỉ lệ thành công: §e%s%%
+shopkeeper.item.error=§cItem lỗi
+shopkeeper.item.notfound=§7Không tìm thấy vật phẩm
+
+# ============ TIÊU ĐỀ & NHÃN UI ============
+shopkeeper.setup.title=§aThiết lập Shopkeeper
+shopkeeper.setup.type.label=§aChọn loại shop
+shopkeeper.setup.tag.label=§aNhập tag cho shopkeeper
+shopkeeper.setup.npcname.label=§aNhập tên hiển thị cho NPC
+
+shopkeeper.folder.create.title=§6Tạo Thư Mục Mới
+shopkeeper.folder.create.name.label=§aTên hiển thị
+shopkeeper.folder.create.subname.label=§aTên phụ (\\n để xuống dòng)
+shopkeeper.folder.create.texture.label=§aTexture (đường dẫn)
+shopkeeper.folder.create.glint.label=§aHiệu ứng lấp lánh
+
+shopkeeper.delete.title=§cXóa mục
+shopkeeper.delete.click=§cNhấn để xóa
+
+shopkeeper.back=§aQuay lại
+shopkeeper.back.hint=§l§6|§r§e Nhấn để quay lại
+
+shopkeeper.create.folder=§6Thư mục
+shopkeeper.create.folder.hint=§l§6|§r§7 Tạo thư mục mới
+shopkeeper.create.item=§bItem
+shopkeeper.create.item.hint=§l§6|§r§7 Thêm slot giao dịch mới
+shopkeeper.delete=§cXóa
+shopkeeper.delete.hint=§l§6|§r§7 Chọn mục để xóa
+shopkeeper.properties=§eThuộc tính
+shopkeeper.properties.hint=§l§6|§r§7 Nhấn để chỉnh sửa thuộc tính
+
+shopkeeper.craft=§aChế tạo
+shopkeeper.craft.hint=§aTỉ lệ thành công: %s%%\n§l§6|§r§e Nhấn để chế tạo 1 lần
+shopkeeper.craft.multiple=§aChế tạo nhiều
+shopkeeper.craft.multiple.hint=§aTỉ lệ thành công: %s%%\n§l§6|§r§e Nhấn để chế tạo nhiều
+shopkeeper.craft.require=§l§6•§r§e Yêu cầu: §l§6
+shopkeeper.craft.need=§l§6|§r§i Cần §e
+shopkeeper.craft.enough=§a Đủ
+shopkeeper.craft.notenough=§c Không đủ
+shopkeeper.craft.multiple.title=§aChế Tạo Nhiều
+shopkeeper.craft.amount.input.label=Nhập số lượng (tối đa: %s)
+
+shopkeeper.settings=§cCài đặt
+shopkeeper.settings.hint=§l§6|§r§e Nhấn để mở cài đặt
+shopkeeper.settings.title=§aCài đặt
+shopkeeper.settings.successrate.label=Tỉ lệ thành công
+
+shopkeeper.sellitem.change=§6Thay Đổi Vật Phẩm Bán
+shopkeeper.sellitem.change.hint=§l§6|§r§e Nhấn để chọn item khác
+
+shopkeeper.ingredient.remove=§cXóa Nguyên Liệu
+shopkeeper.ingredient.remove.hint=§l§6|§r§e Nhấn để xóa nguyên liệu
+shopkeeper.ingredient.select.title=§cChọn nguyên liệu cần xóa
+shopkeeper.ingredient.change.hint=§l§6|§r§c Nhấn để thay đổi nguyên liệu này
+shopkeeper.ingredient.set.hint=§l§6|§r§c Nhấn để đặt nguyên liệu
+
+shopkeeper.empty=Trống
+shopkeeper.preview=Xem trước
+
+shopkeeper.storage.title=Storage - Trang %s
+shopkeeper.page.previous=§eTrang trước
+shopkeeper.page.next=§eTrang sau
+shopkeeper.search=§bTìm kiếm
+shopkeeper.search.hint=§7Nhấn để nhập từ khóa
+shopkeeper.search.key=§7Key: %s
+shopkeeper.search.title=Tìm kiếm
+shopkeeper.search.input.label=Nhập key
+
+shopkeeper.inventory.select.title=Chọn item từ túi
+
+shopkeeper.folder.properties.title=§6Thiết lập thuộc tính
+shopkeeper.folder.properties.name.label=§aTên hiển thị
+shopkeeper.folder.properties.subname.label=§aVăn bản phụ (\\n để xuống dòng)
+shopkeeper.folder.properties.texture.label=§aTexture (đường dẫn)
+shopkeeper.folder.properties.glint.label=§aBật Glint
+
+# ============ GỢI Ý Ô ============
+shopkeeper.slot.empty=Ô trống
+shopkeeper.slot.hint=Ấn vào để đặt mục/vật phẩm

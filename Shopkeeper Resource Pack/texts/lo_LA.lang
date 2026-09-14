@@ -1,0 +1,106 @@
+# ============ SHOPKEEPER PREFIX ============
+shopkeeper.prefix=§l§aຮ້ານຄ້າ§r |: 
+
+# ============ MESSAGES ============
+shopkeeper.tag.invalid=§cປ້າຍກຳກັບບໍ່ຖືກຕ້ອງ!
+shopkeeper.item.added=§aເພີ່ມລາຍການເຂົ້າຮ້ານແລ້ວ.
+shopkeeper.folder.shop.created=§aສ້າງຮ້ານໂຟນເດີແລ້ວ ດ້ວຍປ້າຍ: §f%s
+shopkeeper.folder.created=§aສ້າງໂຟນເດີແລ້ວ.
+shopkeeper.slot.empty=ຊ່ອງຫວ່າງ
+shopkeeper.trade.item.created=§aສ້າງລາຍການຊື້ຂາຍແລ້ວ.
+shopkeeper.delete.noitems=§cບໍ່ມີລາຍການໃຫ້ລຶບ.
+shopkeeper.deleted=§aລຶບແລ້ວ: %s
+shopkeeper.item.invalid=§cລາຍການບໍ່ຖືກຕ້ອງ.
+shopkeeper.inventory.full=§cກະເປົາເຕັມ.
+shopkeeper.craft.missing.ingredients=§cວັດຖຸດິບບໍ່ພໍ!
+shopkeeper.craft.full.storage=§aກະເປົາເຕັມ, ລາຍການຖືກສົ່ງໄປບ່ອນເກັບ.
+shopkeeper.craft.success=§aສຳເລັດ!
+shopkeeper.craft.failure=§cລົ້ມເຫຼວ!
+shopkeeper.craft.all.failed=§cທັງໝົດລົ້ມເຫຼວ.
+shopkeeper.craft.success.multiple=§aສຳເລັດ §f%s§a ຄັ້ງ
+shopkeeper.inventory.no.space=§cກະເປົາບໍ່ມີທີ່ວ່າງ!
+shopkeeper.craft.amount.invalid=§cຈຳນວນບໍ່ຖືກຕ້ອງ (1-%s)
+shopkeeper.ingredient.none=§cບໍ່ມີວັດຖຸດິບໃຫ້ລຶບ.
+shopkeeper.ingredient.deleted=§aລຶບວັດຖຸດິບແລ້ວ.
+shopkeeper.sellitem.changed=§aປ່ຽນລາຍການຂາຍແລ້ວ.
+shopkeeper.folder.properties.updated=§aອັບເດດຄຸນສົມບັດແລ້ວ.
+shopkeeper.sellitem.missing=§cບໍ່ມີລາຍການຂາຍ.
+shopkeeper.value.invalid=§cຄ່າບໍ່ຖືກຕ້ອງ!
+shopkeeper.success.rate.set=§aກຳນົດອັດຕາສຳເລັດເປັນ: §e%s%%
+shopkeeper.item.error=§cລາຍການຜິດພາດ
+shopkeeper.item.notfound=§7ບໍ່ພົບລາຍການ
+
+# ============ UI TITLES & LABELS ============
+shopkeeper.setup.title=§aຕັ້ງຄ່າ Shopkeeper
+shopkeeper.setup.type.label=§aເລືອກປະເພດຮ້ານ
+shopkeeper.setup.tag.label=§aປ້ອນປ້າຍກຳກັບຮ້ານ
+shopkeeper.setup.npcname.label=§aປ້ອນຊື່ສະແດງຂອງ NPC
+
+shopkeeper.folder.create.title=§6ສ້າງໂຟນເດີໃໝ່
+shopkeeper.folder.create.name.label=§aຊື່ສະແດງ
+shopkeeper.folder.create.subname.label=§aຂໍ້ຄວາມຮອງ (\\n ຂຶ້ນບັນທັດໃໝ່)
+shopkeeper.folder.create.texture.label=§aໂຄງສ້າງ (ເສັ້ນທາງ)
+shopkeeper.folder.create.glint.label=§aເອັບເຟັກເງົາ
+
+shopkeeper.delete.title=§cລຶບລາຍການ
+shopkeeper.delete.click=§cກົດເພື່ອລຶບ
+
+shopkeeper.back=§aກັບ
+shopkeeper.back.hint=§l§6|§r§e ກົດເພື່ອກັບຄືນ
+
+shopkeeper.create.folder=§6ໂຟນເດີ
+shopkeeper.create.folder.hint=§l§6|§r§7 ສ້າງໂຟນເດີໃໝ່
+shopkeeper.create.item=§bລາຍການ
+shopkeeper.create.item.hint=§l§6|§r§7 ເພີ່ມຊ່ອງຊື້ຂາຍໃໝ່
+shopkeeper.delete=§cລຶບ
+shopkeeper.delete.hint=§l§6|§r§7 ເລືອກລາຍການເພື່ອລຶບ
+shopkeeper.properties=§eຄຸນສົມບັດ
+shopkeeper.properties.hint=§l§6|§r§7 ກົດເພື່ອແກ້ໄຂຄຸນສົມບັດ
+
+shopkeeper.craft=§aປະດິດ
+shopkeeper.craft.hint=§aອັດຕາສຳເລັດ: %s%%\n§l§6|§r§e ກົດເພື່ອປະດິດ 1 ຄັ້ງ
+shopkeeper.craft.multiple=§aປະດິດຫຼາຍຄັ້ງ
+shopkeeper.craft.multiple.hint=§aອັດຕາສຳເລັດ: %s%%\n§l§6|§r§e ກົດເພື່ອປະດິດຫຼາຍຄັ້ງ
+shopkeeper.craft.require=§l§6•§r§e ຕ້ອງການ: §l§6
+shopkeeper.craft.need=§l§6|§r§i ຕ້ອງໃຊ້ §e
+shopkeeper.craft.enough=§a ພໍດີ
+shopkeeper.craft.notenough=§c ບໍ່ພໍ
+shopkeeper.craft.multiple.title=§aປະດິດຫຼາຍຄັ້ງ
+shopkeeper.craft.amount.input.label=ປ້ອນຈຳນວນ (ສູງສຸດ: %s)
+
+shopkeeper.settings=§cຕັ້ງຄ່າ
+shopkeeper.settings.hint=§l§6|§r§e ກົດເພື່ອເປີດການຕັ້ງຄ່າ
+shopkeeper.settings.title=§aຕັ້ງຄ່າ
+shopkeeper.settings.successrate.label=ອັດຕາສຳເລັດ
+
+shopkeeper.sellitem.change=§6ປ່ຽນລາຍການຂາຍ
+shopkeeper.sellitem.change.hint=§l§6|§r§e ກົດເພື່ອເລືອກລາຍການອື່ນ
+
+shopkeeper.ingredient.remove=§cເອົາວັດຖຸດິບອອກ
+shopkeeper.ingredient.remove.hint=§l§6|§r§e ກົດເພື່ອເອົາວັດຖຸດິບອອກ
+shopkeeper.ingredient.select.title=§cເລືອກວັດຖຸດິບເພື່ອລຶບ
+shopkeeper.ingredient.change.hint=§l§6|§r§c ກົດເພື່ອປ່ຽນວັດຖຸດິບນີ້
+shopkeeper.ingredient.set.hint=§l§6|§r§c ກົດເພື່ອຕັ້ງວັດຖຸດິບ
+
+shopkeeper.empty=ຫວ່າງ
+shopkeeper.preview=ເບິ່ງຕົວຢ່າງ
+
+shopkeeper.storage.title=ບ່ອນເກັບ - ໜ້າ %s
+shopkeeper.page.previous=§eໜ້າກ່ອນ
+shopkeeper.page.next=§eໜ້າຕໍ່ໄປ
+shopkeeper.search=§bຄົ້ນຫາ
+shopkeeper.search.hint=§7ກົດເພື່ອປ້ອນຄຳສຳຄັນ
+shopkeeper.search.key=§7ຄຳສຳຄັນ: %s
+shopkeeper.search.title=ຄົ້ນຫາ
+shopkeeper.search.input.label=ປ້ອນຄຳສຳຄັນ
+
+shopkeeper.inventory.select.title=ເລືອກລາຍການຈາກກະເປົາ
+
+shopkeeper.folder.properties.title=§6ຄຸນສົມບັດໂຟນເດີ
+shopkeeper.folder.properties.name.label=§aຊື່ສະແດງ
+shopkeeper.folder.properties.subname.label=§aຂໍ້ຄວາມຮອງ (\\n ຂຶ້ນບັນທັດໃໝ່)
+shopkeeper.folder.properties.texture.label=§aໂຄງສ້າງ (ເສັ້ນທາງ)
+shopkeeper.folder.properties.glint.label=§aເປີດໃຊ້ເງົາ
+
+# ============ SLOT HINTS ============
+shopkeeper.slot.hint=ກົດເພື່ອວາງລາຍການ/ໂຟນເດີ
