@@ -293,7 +293,7 @@ function getDisplayLore(item, storageName, slot) {
 		}
 	}
 
-	if (item && item.typeId.includes("shulker_box") && storageName !== undefined && slot !== undefined) {
+	if (item && item.typeId.includes("shulker_box")) {
 		const cached = loadShulkerCache(storageName, slot);
 		if (cached) {
 			if (rawtext.length > 0) rawtext.push({ text: "\n" });
@@ -338,7 +338,7 @@ function getDisplayLore(item, storageName, slot) {
 		}
 	}
 
-	if (item && item.typeId.includes("bundle") && storageName !== undefined && slot !== undefined) {
+	if (item && item.typeId.includes("bundle")) {
 		const bundleComp = item.getComponent("minecraft:bundle");
 		if (bundleComp) {
 			const bundleItems = bundleComp.items;
