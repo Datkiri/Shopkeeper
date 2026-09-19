@@ -102,6 +102,16 @@ shopkeeper.folder.properties.subname.label=§aVăn bản phụ (\\n để xuốn
 shopkeeper.folder.properties.texture.label=§aTexture (đường dẫn)
 shopkeeper.folder.properties.glint.label=§aBật Glint
 
+shopkeeper.shulker.loading=§eĐang tải dữ liệu shulker...
+shopkeeper.shulker.empty=§e(Shulker trống)
+shopkeeper.bundle.empty=§e(Bundle trống)
+shopkeeper.migration.start=§e[Shopkeeper] Đang tiến hành gộp entity (Migration)...
+shopkeeper.migration.complete=§a[Shopkeeper] Hoàn tất gộp %s entity lưu trứ cũ thành công!
+shopkeeper.shop.invalid.orphan=§cShop này đã bị xóa hoặc không hợp lệ, tag trên NPC đã được dọn.
+shopkeeper.npc.assigned=§a[Shopkeeper] §fĐã gán NPC vào shop hiện có §e%s§f (type: %s).
+shopkeeper.shop.deleted.confirm=§a[Shopkeeper] §fĐã xóa shop §e%s§f (cấu trúc + toàn bộ entity storage liên quan).
+shopkeeper.storage.cleaned=§a[Shopkeeper] Đã dọn dẻ và gộp §e%s§a storage entity bị trùng hoặc rác.
+
 # ============ GỢI Ý Ô ============
 shopkeeper.slot.empty=Ô trống
 shopkeeper.slot.hint=Ấn vào để đặt mục/vật phẩm

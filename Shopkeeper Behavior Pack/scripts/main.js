@@ -88,7 +88,7 @@ function saveTradeRoot(name, root) {
 }
 
 function isPlayerValid(p) {
-	return !!p;
+	return !!p && !!p.typeId && p.typeId === "minecraft:player";
 }
 
 function saveTradeNode(name, link, modifier) {
@@ -298,7 +298,7 @@ function getDisplayLore(item, storageName, slot) {
 		if (cached) {
 			if (rawtext.length > 0) rawtext.push({ text: "\n" });
 			if (cached.loading) {
-				rawtext.push({ text: "§eĐang tải dữ liệu shulker..." });
+				rawtext.push({ translate: "shopkeeper.shulker.loading" });
 			} else if (cached.items && cached.items.length > 0) {
 				for (let i = 0; i < cached.items.length; i++) {
 					const cItem = cached.items[i];
@@ -333,7 +333,7 @@ function getDisplayLore(item, storageName, slot) {
 					}
 				}
 			} else {
-				rawtext.push({ text: "§e(Shulker trống)" });
+				rawtext.push({ translate: "shopkeeper.shulker.empty" });
 			}
 		}
 	}
@@ -385,7 +385,7 @@ function getDisplayLore(item, storageName, slot) {
 				}
 			} else {
 				if (rawtext.length > 0) rawtext.push({ text: "\n" });
-					rawtext.push({ text: "§e(Bundle trống)" });
+					rawtext.push({ translate: "shopkeeper.bundle.empty" });
 			}
 		}
 	}
@@ -527,7 +527,7 @@ mc.world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
 				}
 			} catch (e) { }
 			// Gửi thông báo nhẹ và hủy tương tác để tránh mở UI rác (thư mục trống)
-			player.sendMessage({ rawtext: [{ text: "§cShop này đã bị xóa hoặc không hợp lệ, tag trên NPC đã được dọn." }] });
+			player.sendMessage({ rawtext: [{ translate: "shopkeeper.shop.invalid.orphan" }] });
 			ev.cancel = true;
 			return;
 		}
@@ -600,7 +600,7 @@ mc.world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
 					// Reusing existing shop tag for additional NPC/entity for the same shop.
 					// Do not force selectItemUi again. Use actual type from data for the tag.
 					player.sendMessage({
-					rawtext: [{ text: `§a[Shopkeeper] §fĐã gán NPC vào shop hiện có §e${rawTag}§f (type: ${typeStr}).` }]
+						rawtext: [{ translate: "shopkeeper.npc.assigned", with: [rawTag, typeStr] }]
 					});
 				}
 			});
@@ -1942,7 +1942,7 @@ mc.system.beforeEvents.startup.subscribe(init => {
 });
 
 function migrateEntitiesCommand(player) {
-	player.sendMessage("§e[Shopkeeper] Đang tiến hành gộp entity (Migration)...");
+	player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.start" }] });
 	let totalMerged = 0;
 	const shops = getAllShops();
 	for (const shop of shops) {
@@ -1987,7 +1987,7 @@ function migrateEntitiesCommand(player) {
 			saveTradeRoot(rootName, root);
 		}
 	}
-	player.sendMessage("§a[Shopkeeper] Hoàn tất gộp " + totalMerged + " entity lưu trứ cũ thành công!");
+	player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.complete", with: [String(totalMerged)] }] });
 }
 
 function getAllShops() {
@@ -2070,7 +2070,7 @@ function deleteShop(player, shopName) {
 
 	player.sendMessage({
 		rawtext: [
-			{ text: "§a[Shopkeeper] §fĐã xóa shop §e${shopName}§f (cấu trúc + toàn bộ entity storage liên quan)." }
+			{ translate: "shopkeeper.shop.deleted.confirm", with: [shopName] }
 		]
 	});
 
@@ -2181,7 +2181,7 @@ function shopManagerUi(player) {
 			if (sel === 51 && player.hasTag("admin")) {
 				const validShopKeys = Array.from(getAllActiveStorageNames());
 				const removed = Storage.cleanupAndMerge(validShopKeys);
-			player.sendMessage({ rawtext: [{ text: `§a[Shopkeeper] Đã dọn dẻ và gộp §e${removed}§a storage entity bị trùng hoặc rác.` }] });
+				player.sendMessage({ rawtext: [{ translate: "shopkeeper.storage.cleaned", with: [String(removed)] }] });
 				return;
 			}
 			// Reverse slot -> shop index

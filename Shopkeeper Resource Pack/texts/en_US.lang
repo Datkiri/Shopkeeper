@@ -102,6 +102,16 @@ shopkeeper.folder.properties.subname.label=§aSub text (\\n for new line)
 shopkeeper.folder.properties.texture.label=§aTexture (path)
 shopkeeper.folder.properties.glint.label=§aEnable Glint
 
-# ============ SLOT HINTS ============
+shopkeeper.shulker.loading=§eLoading shulker data...
+shopkeeper.shulker.empty=§e(Empty shulker)
+shopkeeper.bundle.empty=§e(Empty bundle)
+shopkeeper.migration.start=§e[Shopkeeper] Merging entities (Migration)...
+shopkeeper.migration.complete=§a[Shopkeeper] Completed merging %s old storage entities!
+shopkeeper.shop.invalid.orphan=§cThis shop has been deleted or is invalid; orphan tag cleaned from NPC.
+shopkeeper.npc.assigned=§a[Shopkeeper] §fAssigned NPC to existing shop §e%s§f (type: %s).
+shopkeeper.shop.deleted.confirm=§a[Shopkeeper] §fDeleted shop §e%s§f (structure + all related storage entities).
+shopkeeper.storage.cleaned=§a[Shopkeeper] Cleaned and merged §e%s§a duplicate/garbage storage entities.
+
+# ============ SLOT HINTS =============
 shopkeeper.slot.empty=Empty slot
 shopkeeper.slot.hint=Click to place item/folder
