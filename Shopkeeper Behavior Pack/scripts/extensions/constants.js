@@ -1,4 +1,5 @@
-import { world, ItemTypes, BlockTypes } from "@minecraft/server";
+import { world, system, ItemTypes, BlockTypes } from "@minecraft/server";
+import { log } from "../logger.js";
 
 export const inventory_enabled = true;
 
@@ -32,19 +33,21 @@ function detectCustomContent() {
 			}
 		}
 	} catch (e) {
-		console.warn("[Shopkeeper] Detect error: " + e);
+		log.err("flow", e, { action: "detectCustomContent" });
 	}
 
 	return content;
 }
 
-world.afterEvents.worldLoad.subscribe(() => {
+const refreshCustomContent = () => {
 	custom_content = detectCustomContent();
 	number_of_custom_items =
 		Object.values(custom_content).filter(v => v.type === "item").length;
 	custom_content_keys =
 		new Set(Object.keys(custom_content));
-});
+};
+if (world.afterEvents.worldLoad?.subscribe) world.afterEvents.worldLoad.subscribe(refreshCustomContent);
+else system.run(refreshCustomContent);
 
 export const CHEST_UI_SIZES = new Map([
 	["single", ["§c§h§e§s§t§2§7§r", 27]],

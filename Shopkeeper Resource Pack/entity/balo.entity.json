@@ -1,0 +1,20 @@
+{
+	"format_version": "1.10.0",
+	"minecraft:client_entity": {
+		"description": {
+			"identifier": "shopkeeper:balo",
+			"materials": {
+				"default": "entity_alphatest"
+			},
+			"textures": {
+				"default": "textures/items/bundle"
+			},
+			"geometry": {
+				"default": "geometry.shopkeeper_balo"
+			},
+			"render_controllers": [
+				"controller.render.default"
+			]
+		}
+	}
+}

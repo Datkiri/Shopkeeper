@@ -14,6 +14,8 @@
  * Tracking for added custom items
  * Format: { version: { count: number of custom items } }
  */
+import { log } from "../logger.js";
+
 export const CUSTOM_ITEM_OFFSET = {
 	// When adding custom items, update the count in current version
 	// Or create a new version for better tracking
@@ -82,8 +84,7 @@ export function calculateFinalTextureID(ID, number_of_custom_items, enchanted = 
  */
 export function logOffsetState() {
 	const totalOffset = getTotalCustomItemOffset();
-	console.warn(`[ItemID Config] Total Custom Item Offset: ${totalOffset}`);
-	console.warn('[ItemID Config] Offset History:', CUSTOM_ITEM_OFFSET);
+	log.i("flow", "itemIdConfig offset", { totalOffset, history: CUSTOM_ITEM_OFFSET });
 	return totalOffset;
 }
 

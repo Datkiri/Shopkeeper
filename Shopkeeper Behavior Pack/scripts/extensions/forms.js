@@ -504,6 +504,32 @@ function buildJavaStyleLore(item) {
 	return allLore;
 }
 
+function appendDescriptionFragments(buttonRawtext, itemDesc) {
+	const hasContent = fragment => {
+		if (typeof fragment === 'string') return fragment.trim().length > 0;
+		if (!fragment || typeof fragment !== 'object') return false;
+		if (Array.isArray(fragment)) return fragment.some(hasContent);
+		if (Array.isArray(fragment.rawtext)) return fragment.rawtext.some(hasContent);
+		if ('text' in fragment) return String(fragment.text ?? '').trim().length > 0;
+		if ('translate' in fragment) return String(fragment.translate ?? '').trim().length > 0;
+		return Object.keys(fragment).length > 0;
+	};
+	const append = description => {
+		if (Array.isArray(description)) {
+			for (const fragment of description) append(fragment);
+			return;
+		}
+		let fragments;
+		if (typeof description === 'string') fragments = [{ text: description }];
+		else if (Array.isArray(description?.rawtext)) fragments = description.rawtext;
+		else if (description && typeof description === 'object') fragments = [description];
+		else return;
+		if (!fragments.some(hasContent)) return;
+		buttonRawtext.rawtext.push({ text: '\n' }, ...fragments);
+	};
+	append(itemDesc);
+}
+
 class ChestFormData {
 	#titleText; #buttonArray; #inventoryOverrides;
 	constructor(size = 'small') {
@@ -551,35 +577,6 @@ class ChestFormData {
 		return out;
 	}
 
-	_appendDescFragments(buttonRawtext, itemDesc) {
-		if (!itemDesc) return;
-		if (Array.isArray(itemDesc)) {
-			for (const obj of itemDesc) {
-				if (typeof obj === 'string') {
-					buttonRawtext.rawtext.push({ text: `\n${obj}` });
-				} else if (obj?.rawtext && Array.isArray(obj.rawtext)) {
-					buttonRawtext.rawtext.push({ text: `\n` }, ...obj.rawtext);
-				} else if (obj?.translate) {
-					const frag = { translate: obj.translate };
-					if (obj.with) frag.with = obj.with;
-					buttonRawtext.rawtext.push({ text: `\n` }, frag);
-				} else {
-					buttonRawtext.rawtext.push({ text: `\n` }, obj);
-				}
-			}
-		} else if (typeof itemDesc === 'string') {
-			buttonRawtext.rawtext.push({ text: `\n${itemDesc}` });
-		} else if (itemDesc?.rawtext && Array.isArray(itemDesc.rawtext)) {
-			buttonRawtext.rawtext.push({ text: `\n` }, ...itemDesc.rawtext);
-		} else if (itemDesc?.translate) {
-			const frag = { translate: itemDesc.translate };
-			if (itemDesc.with) frag.with = itemDesc.with;
-			buttonRawtext.rawtext.push({ text: `\n` }, frag);
-		} else {
-			buttonRawtext.rawtext.push({ text: `\n` }, itemDesc);
-		}
-	}
-
 	button(slot, itemName, itemDesc, texture, stackSize = 1, durability = 0, enchanted = false) {
 		const displayTexture = getDisplayTexture(texture);
 		const targetTexture = custom_content_keys.has(displayTexture) ? custom_content[displayTexture]?.texture : displayTexture;
@@ -593,7 +590,7 @@ class ChestFormData {
 		buttonRawtext.rawtext.push(...nameFragments);
 
 		// itemDesc flexible handling
-		this._appendDescFragments(buttonRawtext, itemDesc);
+		appendDescriptionFragments(buttonRawtext, itemDesc);
 
 		if (ID === undefined) {
 			this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [buttonRawtext, targetTexture]);
@@ -630,7 +627,7 @@ class ChestFormData {
 				if (nameFragments.length === 0) continue;
 				buttonRawtext.rawtext.push(...nameFragments);
 
-				this._appendDescFragments(buttonRawtext, itemDesc);
+			appendDescriptionFragments(buttonRawtext, itemDesc);
 
 				if (ID === undefined) {
 					this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [buttonRawtext, targetTexture]);
@@ -813,15 +810,7 @@ class FurnaceFormData {
 			buttonRawtext.rawtext.push({ text: prefix }, ...itemName.rawtext, { text: '§r' });
 		}
 		else return;
-		if (Array.isArray(itemDesc) && itemDesc.length) {
-			itemDesc.forEach(obj => {
-				if (typeof obj === 'string') {
-					buttonRawtext.rawtext.push({ text: `\n${obj}` });
-				} else if (typeof obj === 'object' && obj.rawtext) {
-					buttonRawtext.rawtext.push({ text: `\n` }, ...obj.rawtext);
-				}
-			});
-		}
+		appendDescriptionFragments(buttonRawtext, itemDesc);
 		if (ID === undefined) {
 			this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [buttonRawtext, targetTexture]);
 		} else {

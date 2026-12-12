@@ -2,7 +2,45 @@ import * as mc from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 import { ChestFormData } from "./extensions/forms";
 import Storage from "./storage.js";
-import { loadShulkerCache } from "./shulker.js";
+import { Mailbox } from "./mailbox.js";
+import { openMailboxUi, openMailboxAdminUi } from "./extensions/mailboxUi.js";
+import { loadShulkerCache, sweepExpiredShulkerCache } from "./shulker.js";
+import { plainLocalizationKey } from "./serialize.js";
+import { log, isLogEnabled, LOG_ENABLED } from "./logger.js";
+// fsetCore: chỉ import những gì main.js THỰC SỰ dùng. Các helper khác
+// (FSET_PAGE_SIZE, fsetIsSetNode, parseDecoFormValues, ...) do folderSetUi.js
+// tự import trực tiếp — không kéo vào đây để tránh import thừa gây nhiễu.
+// LƯU Ý: createCategory() gọi nextChildNamespace() nên BẮT BUỘC phải có ở đây.
+import { STORAGE_MAX_SLOT, fsetSlotToPage, collectSubtreeStorageRefs, nextChildNamespace } from "./extensions/fsetCore.js";
+import { folderSetUi, setFolderSetContext, fsetOpenParent } from "./extensions/folderSetUi.js";
+import { shopLevel, discountedAmount, isSeasonOpen, availableStock, restockTime, eventWindow, advanceQuest, dailyOrderCandidate, policyDiscount, tradeAccessReason } from "./extensions/shopFeatures.js";
+import { createPolicyStore, DEFAULT_SHOP_POLICY, DEFAULT_OFFER_POLICY } from "./extensions/policyStore.js";
+import { editAssignedPolicyUi, editAssignedSuccessRateUi, policyLibraryUi, policySelectUi, decoLayoutPageUi } from "./extensions/policyAdminUi.js";
+import { initBalo } from "./balo.js";
+
+const policyStore = createPolicyStore(mc.world);
+
+function _isUserCancelled(error) {
+	const value = String(error?.message || "").toLowerCase();
+	return error?.name === "UserCancelledError" || value.includes("user cancelled") || value.includes("canceled form");
+}
+
+function _isFormConflict(error) {
+	const value = String(error?.message || "").toLowerCase();
+	return value.includes("another form") || value.includes("already open");
+}
+
+// Observe the final promise in each form chain so handler failures are logged too.
+// Return the original promise to preserve existing callers' control flow.
+function _guardForm(promise, tag) {
+	if (!promise || typeof promise.catch !== "function") return promise;
+	promise.catch(error => {
+		if (_isUserCancelled(error)) return;
+		if (_isFormConflict(error)) { log.d("ui", tag + ".show form conflict"); return; }
+		log.err("ui", error, { action: tag + ".show" });
+	});
+	return promise;
+}
 
 // Protect storage entities from any damage so they never disappear or get killed.
 mc.world.beforeEvents.entityHurt.subscribe((ev) => {
@@ -12,18 +50,140 @@ mc.world.beforeEvents.entityHurt.subscribe((ev) => {
 	const type = hurt.typeId;
 	const hasTag = typeof hurt.hasTag === "function" ? hurt.hasTag("shopstorage") : false;
 
-	if (type === "shopkeeper:storage_entity" || hasTag) {
+	if (type === "shopkeeper:storage_entity" || type === "shopkeeper:mailbox_entity" || type === "shopkeeper:balo" || hasTag) {
 		ev.cancel = true;
 	}
 });
 
 // Load shop DP data vao RAM cache khi world start
-mc.world.afterEvents.worldLoad.subscribe(() => {
+const queueShopBoot = () => {
 	mc.system.runTimeout(() => {
+		log.i("flow", "worldLoad → boot", { enabled: isLogEnabled() });
 		try { if (typeof Storage.loadAllToRam === "function") Storage.loadAllToRam(); }
-		catch (e) { console.warn("[Shopkeeper] loadAllToRam error:", e); }
+		catch (e) { log.err("flow", e, { action: "loadAllToRam" }); }
+		try { migrateBundleContentsOnce(); }
+		catch (e) { log.err("mig", e, { action: "migrateBundleContentsOnce" }); }
+		// Chạy SAU bundle migration: backfill localizationKey cho record đã persist.
+		try { migrateLocalizationKeyOnce(); }
+		catch (e) { log.err("mig", e, { action: "migrateLocalizationKeyOnce" }); }
+		try { migrateTradePolicies(); }
+		catch (e) { log.err("mig", e, { action: "migrateTradePolicies" }); }
 	}, 20);
-});
+};
+if (mc.world.afterEvents.worldLoad?.subscribe) mc.world.afterEvents.worldLoad.subscribe(queueShopBoot);
+else mc.system.run(queueShopBoot);
+
+/** Cờ DP đánh dấu migration bundle-contents (v1 -> v2) đã chạy. */
+const MIGRATION_FLAG_BUNDLE = "mig:bundleContents:v2";
+
+/**
+ * Migration MỘT LẦN: các bundle lưu trước khi addon hỗ trợ persist contents
+ * sẽ không có field `contents` trong display data. Thay vì "self-heal" từng
+ * entry mỗi lần mở folder (tốn entity read), ta quét một lần khi vào world.
+ */
+function migrateBundleContentsOnce() {
+	try {
+		if (mc.world.getDynamicProperty(MIGRATION_FLAG_BUNDLE)) return;
+	} catch (_) {
+		return;
+	}
+
+	let migrated = 0;
+	try {
+		const ids = (typeof mc.world.getDynamicPropertyIds === "function") ? mc.world.getDynamicPropertyIds() : [];
+		for (const id of ids) {
+			if (typeof id !== "string" || !id.startsWith("db:shop:")) continue;
+			const nameKey = id.slice("db:shop:".length);
+			const data = Storage.getDisplayData(nameKey);
+			if (!data) continue;
+			for (const slotStr of Object.keys(data)) {
+				const rec = data[slotStr];
+				if (!rec || typeof rec.typeId !== "string" || !rec.typeId.includes("bundle")) continue;
+				if (Array.isArray(rec.contents)) continue; // đã có -> bỏ qua
+				const slot = Number(slotStr);
+				try {
+					const live = Storage.get(null, nameKey, slot);
+					if (live && live.typeId && live.typeId.includes("bundle")) {
+						Storage.set(null, nameKey, slot, live.clone());
+						migrated++;
+					} else {
+						// Không đọc được item sống -> đánh dấu contents rỗng để không quét lại.
+						rec.contents = [];
+					}
+				} catch (_) {
+					rec.contents = [];
+				}
+			}
+		}
+	} catch (e) {
+		log.err("mig", e, { action: "migrateBundleContentsOnce scan" });
+	}
+
+	try { mc.world.setDynamicProperty(MIGRATION_FLAG_BUNDLE, true); } catch (_) {}
+	if (migrated > 0) {
+		log.mig("bundleContents done", { updated: migrated });
+	}
+}
+
+/** Cờ DP đánh dấu migration backfill localizationKey đã chạy. */
+const MIGRATION_FLAG_LK = "mig:localizationKey:v1";
+
+/**
+ * Migration MỘT LẦN: backfill `localizationKey` cho các record đã persist.
+ *
+ * Lý do: trước khi sửa, serializeItem() đọc `item.localizationKey` trực tiếp
+ * không bọc try/catch. Property này @throws EngineError, nên nhiều record bị
+ * lưu với `localizationKey: null` → UI hiển thị typeId thô ("item.red_bundle").
+ *
+ * Code đã sửa chỉ áp dụng cho lần GHI TIẾP THEO. Record cũ trong DP vẫn null,
+ * nên phải backfill một lần: đọc ItemStack sống từ entity rồi ghi lại record.
+ *
+ * Record nào không đọc được item sống thì để nguyên (không bịa key) — lần
+ * người chơi thao tác với slot đó, record sẽ được ghi lại đúng.
+ */
+function migrateLocalizationKeyOnce() {
+	try {
+		if (mc.world.getDynamicProperty(MIGRATION_FLAG_LK)) return;
+	} catch (_) {
+		return;
+	}
+
+	let migrated = 0;
+	try {
+		const ids = (typeof mc.world.getDynamicPropertyIds === "function") ? mc.world.getDynamicPropertyIds() : [];
+		for (const id of ids) {
+			if (typeof id !== "string" || !id.startsWith("db:shop:")) continue;
+			const nameKey = id.slice("db:shop:".length);
+			const data = Storage.getDisplayData(nameKey);
+			if (!data) continue;
+			for (const slotStr of Object.keys(data)) {
+				const rec = data[slotStr];
+				if (!rec || typeof rec.typeId !== "string") continue;
+				// Đã có key hợp lệ -> bỏ qua.
+				if (typeof rec.localizationKey === "string" && rec.localizationKey.length > 0) continue;
+				const slot = Number(slotStr);
+				try {
+					const live = Storage.get(null, nameKey, slot);
+					if (live) {
+						const lk = plainLocalizationKey(live);
+						// Chỉ ghi lại khi THỰC SỰ lấy được key, tránh ghi rác vô ích.
+						if (lk) {
+							Storage.set(null, nameKey, slot, live.clone());
+							migrated++;
+						}
+					}
+				} catch (_) {}
+			}
+		}
+	} catch (e) {
+		log.err("mig", e, { action: "migrateLocalizationKeyOnce scan" });
+	}
+
+	try { mc.world.setDynamicProperty(MIGRATION_FLAG_LK, true); } catch (_) {}
+	if (migrated > 0) {
+		log.mig("localizationKey done", { backfilled: migrated });
+	}
+}
 
 function getNode(root, link) {
 	if (!link || link.length === 0) return root;
@@ -49,28 +209,80 @@ function sendTitle(player, key, params = []) {
 /** RAM cache cho trade JSON — tránh đọc Dynamic Property mỗi lần */
 const _tradeRam = new Map();
 
+/**
+ * Bộ đếm phiên bản dữ liệu shop (trade + storage).
+ * Mọi thao tác ghi (tạo/xoá/sửa shop, set item) đều bump số này.
+ * Các cache phái sinh (danh sách shop, active storage names) so sánh version
+ * để biết khi nào cần dựng lại — thay vì JSON.parse toàn bộ cây mỗi lần gọi.
+ */
+let _dataVersion = 0;
+function bumpDataVersion() { _dataVersion++; }
+function getDataVersion() { return _dataVersion; }
+
 /** Cache getDynamicPropertyIds — tránh gọi nhiều lần trong 1 tick */
 let _dpIdsCache = null;
 let _dpIdsCacheTs = 0;
+let _dpIdsCacheVersion = -1;
 function getCachedDpIds() {
 	const now = Date.now();
-	if (_dpIdsCache && (now - _dpIdsCacheTs) < 2000) return _dpIdsCache;
+	// Bust sớm khi có ghi dữ liệu: id mới (vd "trade:<name>") phải hiện ngay,
+	// không chờ hết TTL 2s.
+	if (_dpIdsCache && _dpIdsCacheVersion === _dataVersion && (now - _dpIdsCacheTs) < 2000) return _dpIdsCache;
 	_dpIdsCache = (typeof mc.world.getDynamicPropertyIds === "function") ? mc.world.getDynamicPropertyIds() : [];
 	_dpIdsCacheTs = now;
+	_dpIdsCacheVersion = _dataVersion;
 	return _dpIdsCache;
+}
+
+/** Xoá cache id DP (gọi khi chắc chắn có key thêm/bớt). */
+function invalidateDpIdsCache() {
+	_dpIdsCache = null;
+	_dpIdsCacheVersion = -1;
+}
+
+/**
+ * Vô hiệu hoá toàn bộ cache liên quan tới một shop: trade RAM, DP ids,
+ * và display data của storage. Dùng cho cả xoá, tạo, và ghi đè shop.
+ *
+ * An toàn dữ liệu: flush các thay đổi storage đang chờ xuống DP TRƯỚC khi
+ * bỏ RAM cache, để không mất ghi chưa kịp flush (write-behind).
+ * Riêng luồng xoá shop thì caller đã tự gọi Storage.deleteFor() sau đó.
+ */
+function invalidateShopCache(name, opts = {}) {
+	const { discardPending = false } = opts;
+	if (!discardPending) {
+		try { if (typeof Storage.flushNow === "function") Storage.flushNow(); } catch (_) {}
+	}
+	if (name) {
+		_tradeRam.delete(name);
+		try {
+			if (typeof Storage._ramDelete === "function") Storage._ramDelete(name);
+		} catch (_) {}
+	}
+	invalidateDpIdsCache();
+	bumpDataVersion();
 }
 
 function loadTradeRoot(name) {
 	const cached = _tradeRam.get(name);
-	if (cached !== undefined) return cached;
+	if (cached !== undefined) {
+		log.d("trade", "loadTradeRoot RAM hit", { name });
+		return cached;
+	}
 	try {
 		const key = "trade:" + name;
 		const raw = mc.world.getDynamicProperty(key);
 		const result = raw ? JSON.parse(raw) : null;
 		_tradeRam.set(name, result);
+		log.trade("loadTradeRoot disk", {
+			name,
+			found: !!raw,
+			bytes: raw ? raw.length : 0,
+			children: result && Array.isArray(result.children) ? result.children.length : 0,
+		});
 		return result;
 	} catch (e) {
-		console.warn("[Shopkeeper] Failed to load trade root '" + name + "':", e);
+		log.err("trade", e, { action: "loadTradeRoot", name });
 		return null;
 	}
 }
@@ -78,17 +290,120 @@ function loadTradeRoot(name) {
 function saveTradeRoot(name, root) {
 	try {
 		const key = "trade:" + name;
-		mc.world.setDynamicProperty(key, JSON.stringify(root));
+		const json = JSON.stringify(root);
+		mc.world.setDynamicProperty(key, json);
 		_tradeRam.set(name, root); // update RAM cache
+		log.disk("saveTradeRoot DP+RAM", {
+			name,
+			bytes: json.length,
+			children: root && Array.isArray(root.children) ? root.children.length : 0,
+		});
+		// Dữ liệu shop đã đổi → danh sách shop & registry phải dựng lại.
+		bumpDataVersion();
 		return true;
 	} catch (e) {
-		console.warn("[Shopkeeper] Failed to save trade root '" + name + "':", e);
+		log.err("trade", e, { action: "saveTradeRoot", name });
 		return false;
 	}
 }
 
+function legacyOfferPolicy(node) {
+	return {
+		...DEFAULT_OFFER_POLICY,
+		successRate: Number(node.successRate ?? DEFAULT_OFFER_POLICY.successRate),
+		stockMax: Number(node.stockMax ?? 0),
+		restockMinutes: Number(node.restockMinutes ?? 1440),
+		questTarget: Number(node.questTarget ?? 0),
+		questMode: node.questMode || "repeat",
+		questRewardStacks: Number(node.questRewardStacks ?? 1),
+		requiredLevel: Number(node.requiredLevel ?? 1),
+		season: "all",
+		calendarId: node.season && node.season !== "all" ? node.season : undefined,
+		dailyOrderEnabled: node.dailyOrderEnabled === true,
+		dailyOrderTarget: Number(node.dailyOrderTarget ?? 1)
+	};
+}
+
+function effectiveShopPolicy(root) {
+	if (!root?.shopPolicyId) return DEFAULT_SHOP_POLICY;
+	try { return policyStore.get("shop", root.shopPolicyId)?.data || null; }
+	catch (e) { log.err("trade", e, { action: "effectiveShopPolicy", id: root.shopPolicyId }); return null; }
+}
+
+function effectiveOfferPolicy(node) {
+	if (!node?.offerPolicyId) return legacyOfferPolicy(node || {});
+	try { return policyStore.get("offer", node.offerPolicyId)?.data || null; }
+	catch (e) { log.err("trade", e, { action: "effectiveOfferPolicy", id: node.offerPolicyId }); return null; }
+}
+
+function policyFingerprint(data) {
+	const raw = JSON.stringify(data);
+	let hash = 2166136261;
+	for (let i = 0; i < raw.length; i++) hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619) >>> 0;
+	return hash.toString(36);
+}
+
+function newTradeId() { return `t_${Date.now().toString(36)}_${Math.floor(Math.random() * 0x100000000).toString(36)}`; }
+
+function migrateTradePolicies() {
+	const shopDefault = policyStore.get("shop", "default");
+	if (!shopDefault) policyStore.publish("shop", "default", "Default shop", DEFAULT_SHOP_POLICY);
+	else if (shopDefault.revision === 1 && shopDefault.data.maxDiscount === 25 && shopDefault.data.maxSurcharge === 100 &&
+		shopDefault.data.dailySpecialDiscount === 10 && shopDefault.data.dailySpecialEnabled === true && shopDefault.data.dailyOrderEnabled === true &&
+		JSON.stringify(shopDefault.data.reputation) === JSON.stringify([{ purchases: 0, discount: 0 }, { purchases: 5, discount: 5 }, { purchases: 20, discount: 10 }, { purchases: 50, discount: 15 }])) {
+		policyStore.publish("shop", "default", shopDefault.name, DEFAULT_SHOP_POLICY, Date.now(), shopDefault.revision);
+	}
+	const offerDefault = policyStore.get("offer", "default");
+	if (!offerDefault) policyStore.publish("offer", "default", "Default offer", DEFAULT_OFFER_POLICY);
+	else if (offerDefault.revision === 1 && offerDefault.data.dailySpecialEligible === true &&
+		offerDefault.data.successRate === 100 && offerDefault.data.stockMax === 0 && offerDefault.data.questTarget === 0) {
+		const neutralOfferDefault = { ...DEFAULT_OFFER_POLICY, dailySpecialEligible: false };
+		policyStore.publish("offer", "default", offerDefault.name, neutralOfferDefault, Date.now(), offerDefault.revision);
+	}
+	const seasons = [
+		["spring", "03-01T00:00", "06-01T00:00"], ["summer", "06-01T00:00", "09-01T00:00"],
+		["autumn", "09-01T00:00", "12-01T00:00"], ["winter", "12-01T00:00", "03-01T00:00"]
+	];
+	for (const [id, start, end] of seasons) {
+		if (!policyStore.get("event", id)) policyStore.publish("event", id, id, { repeat: "annual", start, end, priority: 0, discount: 0 });
+	}
+	for (const shop of getAllShops()) {
+		const original = loadTradeRoot(shop.name);
+		if (!original) continue;
+		const root = JSON.parse(JSON.stringify(original));
+		let changed = false;
+		if (!root.shopId) { root.shopId = `s_${shop.name}`; changed = true; }
+		if (!root.shopPolicyId) { root.shopPolicyId = "default"; changed = true; }
+		function visit(node) {
+			for (const child of node.children || []) {
+				if (child.type === "item") {
+					if (!child.tradeId) {
+						child.tradeId = newTradeId();
+						changed = true;
+					}
+					if (!child.offerPolicyId) {
+						const data = legacyOfferPolicy(child);
+						const id = JSON.stringify(data) === JSON.stringify(DEFAULT_OFFER_POLICY) ? "default" : `legacy_${policyFingerprint(data)}`;
+						const existing = policyStore.get("offer", id);
+						if (!existing) policyStore.publish("offer", id, `Legacy ${id}`, data);
+						else if (JSON.stringify(existing.data) !== JSON.stringify(data)) throw new Error(`Policy hash collision: ${id}`);
+						child.offerPolicyId = id;
+						changed = true;
+					}
+				} else if (child.children) visit(child);
+			}
+		}
+		visit(root);
+		if (changed && !saveTradeRoot(shop.name, root)) throw new Error(`Failed policy migration for ${shop.name}`);
+	}
+}
+
 function isPlayerValid(p) {
-	return !!p && !!p.typeId && p.typeId === "minecraft:player";
+	try {
+		if (!p || p.typeId !== "minecraft:player") return false;
+		const validity = p.isValid;
+		return typeof validity === "function" ? validity.call(p) === true : validity === true;
+	} catch (_) { return false; }
 }
 
 function saveTradeNode(name, link, modifier) {
@@ -107,6 +422,12 @@ function isItemShopRoot(root) {
 	if (!root) return false;
 	if (root.shop_type === "item") return true;
 	if (root.shop_type === "folder") return false;
+	// BẮT BUỘC: Thư mục Set là shop dạng LƯỚI, không bao giờ là shop 1-vật-phẩm.
+	// Thiếu nhánh này thì nó rơi xuống heuristic legacy bên dưới: shop Thư mục Set
+	// chỉ có đúng 1 item ở slot 0 sẽ bị nhận NHẦM là "Vật phẩm" → isItemShopRoot
+	// trả true → nút Back trong enhancedTradeUi bị bỏ qua (if (!isItemShop))
+	// và NPC mở thẳng UI trade, không bao giờ vào lại được Thư mục Set.
+	if (root.shop_type === "folderSet") return false;
 	// legacy without shop_type set: single direct item child
 	const ch = root.children || [];
 	return ch.length === 1 && ch[0] && ch[0].type === "item";
@@ -127,6 +448,255 @@ function isSameItemDetailed(itemA, itemB) {
 }
 
 /**
+ * So khớp item bằng ItemStack thật và các thuộc tính Script API đọc được.
+ *
+ * Vì sao cần: normalizeItem() chỉ so typeId + nameTag + lore + enchantments +
+ * damage. Nó BỎ QUA trim, dyed leather, map, potion, firework, banner, sách,
+ * và mọi addon component. Hệ quả: hai item khác nhau về NBT vẫn bị coi là
+ * "giống nhau" → craft tiêu nhầm item.
+ *
+ * Script API không có equals/getRawNbt chính thức. Raw NBT chỉ là nhánh mở
+ * rộng nếu host cung cấp; native isStackableWith bảo vệ item xếp chồng.
+ * Live so với plain record phải fail-closed.
+ *
+ * @param {ItemStack|object} a
+ * @param {ItemStack|object} b
+ * @returns {boolean}
+ */
+function itemMatches(a, b, matchContext) {
+	if (!a || !b) return false;
+
+	// Đọc typeId AN TOÀN: handle invalid (entity nguồn đã chết) sẽ throw ở
+	// bất kỳ truy cập thuộc tính nào, kể cả typeId. Phải bọc riêng, vì nếu
+	// throw ở đây thì cả hàm thoát ra ngoài.
+	let aType = null, bType = null;
+	try { aType = a.typeId ?? null; } catch (_) { return false; }
+	try { bType = b.typeId ?? null; } catch (_) { return false; }
+
+	// Đường nhanh: typeId khác → chắc chắn không khớp.
+	if (aType && bType && aType !== bType) return false;
+
+	const aLive = isLiveStack(a);
+	const bLive = isLiveStack(b);
+	// A plain DP record cannot prove equivalence to a live stack's hidden NBT.
+	if (aLive !== bLive) return false;
+
+	if (aLive && bLive) {
+		try {
+			const aProperties = itemDynamicProperties(a);
+			const bProperties = itemDynamicProperties(b);
+			// Unsupported on both stacks is compatible; a read failure is not proof of equality.
+			if (aProperties === null || bProperties === null || JSON.stringify(aProperties) !== JSON.stringify(bProperties)) return false;
+			// equals() không phải API ItemStack chính thức.
+			return compareStackComponents(a, b, matchContext?.depth || 0, matchContext?.seen || []);
+		} catch (_) {
+			// Live item không đọc đủ dữ liệu thì fail closed.
+			return false;
+		}
+	}
+
+	try {
+		return isSameItemDetailed(a, b);
+	} catch (_) {
+		return false;
+	}
+}
+
+function itemDynamicProperties(item) {
+	try {
+		if (typeof item.getDynamicPropertyIds !== "function" || typeof item.getDynamicProperty !== "function") return undefined;
+		return item.getDynamicPropertyIds().sort().map(id => [id, item.getDynamicProperty(id)]);
+	} catch (_) { return null; }
+}
+
+/** Kiểm tra object có phải ItemStack sống (có API native) không. */
+function isLiveStack(x) {
+	if (!x) return false;
+	try {
+		return typeof x.typeId === "string" && typeof x.clone === "function";
+	} catch (_) {
+		return false;
+	}
+}
+
+/**
+ * Tạo khoá so khớp ổn định cho một item.
+ *
+ * Với ItemStack sống, khoá gồm các component đọc được và dynamic properties.
+ * Không khẳng định bao phủ NBT ẩn mà Script API không expose.
+ *
+ * Plain record chỉ dùng cho hiển thị hoặc so plain với plain; không chứng minh
+ * tương đương với ItemStack sống.
+ *
+ * QUAN TRỌNG: khoá KHÔNG bao gồm `amount`. Số lượng là thuộc tính của STACK,
+ * không phải của LOẠI item. Nếu gộp amount vào khoá thì 3 apple và 64 apple
+ * sẽ ra hai khoá khác nhau → không cộng dồn được số lượng khi so khớp
+ * (mỗi stack trong túi là một khoá riêng → luôn báo "thiếu nguyên liệu").
+ *
+ * QUAN TRỌNG: hai vế so sánh phải cùng đi qua hàm này để khoá khớp định dạng.
+ */
+function itemKeyOf(item) {
+	if (!item) return "null";
+
+	if (isLiveStack(item)) {
+		try {
+			const base = normalizeItem(item);
+			// Bỏ `amount` — xem ghi chú đầu hàm.
+			delete base.amount;
+
+			// Bổ sung dấu vân NBT nếu API cho phép; nếu không, vẫn hơn bản cũ
+			// nhờ các component bên dưới.
+			let nbt = null;
+			try {
+				if (typeof item.getRawNbt === "function") nbt = item.getRawNbt();
+			} catch (_) {}
+
+			const extra = {
+				nbt: nbt ?? undefined,
+				dynamicProperties: itemDynamicProperties(item),
+				enchantable: safeComponentData(safeComponent(item, "minecraft:enchantable")),
+				dyeable: safeComponentData(safeComponent(item, "minecraft:dyeable")),
+				potion: safeComponentData(safeComponent(item, "minecraft:potion")),
+			};
+
+			// Nếu getRawNbt() có dữ liệu thì đó là tín hiệu mạnh nhất.
+			if (nbt != null) {
+				return JSON.stringify({ t: base.typeId, n: base.nameTag, nbt, dynamicProperties: extra.dynamicProperties });
+			}
+			return JSON.stringify({ ...base, ...extra });
+		} catch (_) {
+			// rơi về nhánh plain bên dưới
+		}
+	}
+
+	const plain = normalizeItem(item);
+	if (plain) delete plain.amount;
+	return JSON.stringify(plain);
+}
+
+/**
+ * So sánh hai ItemStack sống theo các component ảnh hưởng đến "danh tính" item.
+ * Không coi component không đọc được là bằng nhau.
+ */
+function compareStackComponents(a, b, depth = 0, seen = []) {
+	if (depth > 8) return false;
+	if (seen.some(pair => pair[0] === a && pair[1] === b)) return true;
+	seen.push([a, b]);
+	function read(item, getter) {
+		try { return { ok: true, value: getter(item) }; } catch (_) { return { ok: false }; }
+	}
+	function same(getter, normalize) {
+		const left = read(a, getter), right = read(b, getter);
+		if (!left.ok || !right.ok) return false;
+		const leftValue = normalize ? normalize(left.value) : left.value;
+		const rightValue = normalize ? normalize(right.value) : right.value;
+		return JSON.stringify(leftValue) === JSON.stringify(rightValue);
+	}
+	function identity(value) { return value; }
+	// Check outside raw NBT: some hosts do not include these fields in raw NBT.
+	if (!same(function (item) { return item.lockMode; }, identity)) return false;
+	if (!same(function (item) { return item.keepOnDeath; }, identity)) return false;
+	if (!same(function (item) { return item.getTags(); }, function (value) { return [...(value || [])].sort(); })) return false;
+	if (!same(function (item) { return item.getCanDestroy(); }, function (value) { return [...(value || [])].sort(); })) return false;
+	if (!same(function (item) { return item.getCanPlaceOn(); }, function (value) { return [...(value || [])].sort(); })) return false;
+
+	try {
+		const stackable = Number(a.maxAmount) > 1 || Number(b.maxAmount) > 1;
+		if (stackable && (typeof a.isStackableWith !== "function" || typeof b.isStackableWith !== "function")) return false;
+		if (stackable && (!a.isStackableWith(b) || !b.isStackableWith(a))) return false;
+	} catch (_) { return false; }
+
+	// An inventory component without an inspectable container is unverifiable.
+	function readComponent(item, id) {
+		try { return { ok: true, value: item.getComponent ? item.getComponent(id) : null }; } catch (_) { return { ok: false, value: null }; }
+	}
+	const aiResult = readComponent(a, "minecraft:inventory");
+	const biResult = readComponent(b, "minecraft:inventory");
+	if (!aiResult.ok || !biResult.ok) return false;
+	const ai = aiResult.value;
+	const bi = biResult.value;
+	if (!!ai !== !!bi) return false;
+	if (ai || bi) {
+		try {
+			const ac = ai?.container, bc = bi?.container;
+			if (!ac || !bc || ac.size !== bc.size || typeof ac.getItem !== "function" || typeof bc.getItem !== "function") return false;
+			for (let i = 0; i < ac.size; i++) {
+				const av = ac.getItem(i), bv = bc.getItem(i);
+				if (!!av !== !!bv) return false;
+				if (av && (av.amount !== bv.amount || !itemMatches(av, bv, { depth: depth + 1, seen }))) return false;
+			}
+		} catch (_) { return false; }
+	}
+
+	// Dữ liệu NBT thô nếu API expose (Bedrock: getComponent("minecraft:..."))
+	let aNbt = null, bNbt = null, hasRawNbt = false;
+	try {
+		if (typeof a.getRawNbt === "function" && typeof b.getRawNbt === "function") {
+			aNbt = a.getRawNbt();
+			bNbt = b.getRawNbt();
+			hasRawNbt = aNbt != null && bNbt != null;
+		} else if (typeof a.getRawNbt === "function" || typeof b.getRawNbt === "function") return false;
+		if (aNbt != null || bNbt != null) return JSON.stringify(aNbt) === JSON.stringify(bNbt);
+	} catch (_) { return false; }
+	if (!hasRawNbt && /(?:shulker_box|bundle)/.test(String(a.typeId)) && !ai && !bi) return false;
+
+	// Không có NBT thô → so từng component quan trọng.
+	const checks = [
+		"minecraft:enchantable",
+		"minecraft:durability",
+		"minecraft:dyeable",
+		"minecraft:damage",
+		"minecraft:potion",
+		"minecraft:cooldown",
+	];
+	for (const id of checks) {
+		const caResult = readComponent(a, id), cbResult = readComponent(b, id);
+		if (!caResult.ok || !cbResult.ok) return false;
+		const ca = caResult.value, cb = cbResult.value;
+		const da = safeComponentData(ca);
+		const db = safeComponentData(cb);
+		if ((ca && da === null) || (cb && db === null)) return false;
+		if (JSON.stringify(da) !== JSON.stringify(db)) return false;
+	}
+
+	// Cuối cùng vẫn phải khớp name + lore.
+	return isSameItemDetailed(a, b);
+}
+
+function safeComponent(item, id) {
+	try { return item.getComponent ? item.getComponent(id) : null; } catch (_) { return null; }
+}
+
+function safeComponentData(comp) {
+	if (!comp) return null;
+	try {
+		if (typeof comp.getEnchantments === "function") {
+			return (comp.getEnchantments() || []).map(e => ({ id: e.type?.id ?? e.id, level: e.level }));
+		}
+		if (typeof comp.damage === "number") return { damage: comp.damage };
+		if (typeof comp.color !== "undefined") return { color: comp.color };
+		if (typeof comp.getPotionType === "function") return comp.getPotionType();
+		return { present: true };
+	} catch (_) {
+		return null;
+	}
+}
+
+/**
+ * Lấy ItemStack thật cho một ingredient/slot, ưu tiên live cache.
+ * Trả về object có API native nếu có, else plain record từ DP.
+ */
+function resolveLiveItem(player, storageName, slot) {
+	try {
+		if (Storage && typeof Storage.getLive === "function") {
+			const live = Storage.getLive(player, storageName, slot);
+			if (live) return live;
+		}
+	} catch (_) {}
+	return Storage.get(player, storageName, slot);
+}
+
+/**
  * Best-effort item identity for matching ingredients vs inventory contents.
  * Limitations (by design - Bedrock script ItemStack has limited public API):
  *  - Does NOT deeply compare custom NBT, CanPlaceOn, CanDestroy, potion effects,
@@ -134,6 +704,9 @@ function isSameItemDetailed(itemA, itemB) {
  *  - Two items that "look the same" to a player may still fail to match if they
  *    carry addon-specific components.
  *  - We always clone on storage boundaries to avoid accidental mutation.
+ *
+ * LƯU Ý: nếu bạn cần so khớp CHÍNH XÁC, dùng itemMatches() (có hỗ trợ live
+ * ItemStack + NBT). Hàm này chỉ là fallback mềm cho dữ liệu plain.
  */
 function normalizeItem(item) {
 	if (!item) return null;
@@ -302,14 +875,7 @@ function getDisplayLore(item, storageName, slot) {
 			} else if (cached.items && cached.items.length > 0) {
 				for (let i = 0; i < cached.items.length; i++) {
 					const cItem = cached.items[i];
-					let nameParts = [];
-					if (cItem.nameTag && cItem.nameTag.trim() !== "") {
-						nameParts = [{ text: cItem.nameTag }];
-					} else if (cItem.localizationKey) {
-						nameParts = [{ translate: cItem.localizationKey }];
-					} else {
-						nameParts = [{ text: cItem.typeId || "Unknown" }];
-					}
+					const nameParts = getItemNameRawtext(cItem);
 
 					rawtext.push({ text: "§i" }, ...nameParts, { text: ` x${cItem.amount}` });
 
@@ -339,23 +905,22 @@ function getDisplayLore(item, storageName, slot) {
 	}
 
 	if (item && item.typeId.includes("bundle")) {
-		const bundleComp = item.getComponent("minecraft:bundle");
-		if (bundleComp) {
-			const bundleItems = bundleComp.items;
-			if (bundleItems && bundleItems.length > 0) {
+		const invComp = item.getComponent("minecraft:inventory");
+		const bundleItems = [];
+		if (invComp && invComp.container) {
+			const container = invComp.container;
+			for (let j = 0; j < container.size; j++) {
+				const it = container.getItem(j);
+				if (it) bundleItems.push(it);
+			}
+		}
+		if (bundleItems.length > 0) {
 				if (rawtext.length > 0) rawtext.push({ text: "\n" });
 				for (let i = 0; i < bundleItems.length; i++) {
 					const bItem = bundleItems[i];
 					if (!bItem) continue;
 
-					let nameParts = [];
-					if (bItem.nameTag && bItem.nameTag.trim() !== "") {
-						nameParts = [{ text: bItem.nameTag }];
-					} else if (typeof bItem.localizationKey === "string") {
-						nameParts = [{ translate: bItem.localizationKey }];
-					} else {
-						nameParts = [{ text: bItem.typeId || "Unknown" }];
-					}
+					const nameParts = getItemNameRawtext(bItem);
 
 					rawtext.push({ text: "§i" }, ...nameParts, { text: ` x${bItem.amount}` });
 
@@ -388,7 +953,6 @@ function getDisplayLore(item, storageName, slot) {
 					rawtext.push({ translate: "shopkeeper.bundle.empty" });
 			}
 		}
-	}
 	return { rawtext };
 }
 
@@ -430,27 +994,588 @@ function getEnchantmentInfo(item) {
 	};
 }
 
+/**
+ * Gửi thông báo có chèn TÊN ITEM đã bản địa hoá đúng cách.
+ *
+ * VẤN ĐỀ: sendTitle() đẩy `params` vào `with` của translate → mỗi phần tử
+ * PHẢI là string. Nhưng tên item đã bản địa hoá là `{translate: "item.red_bundle"}`,
+ * object không nhét vào `with` được. Nếu ép thành string thì lại in ra typeId thô
+ * — đúng lỗi "item.red_bundle" trong ảnh.
+ *
+ * CÁCH GIẢI: không dùng `with`. Tự dựng rawtext gồm 3 phần:
+ *   [prefix] [key đã cắt %s] [tên item dạng {translate: lk} hoặc {text: nameTag}]
+ * Client resolve `{translate}` theo ngôn ngữ người chơi, nên tên item đúng.
+ *
+ * `key` phải là chuỗi có chứa `%s`; ta cắt bỏ `%s` rồi nối tên item vào sau,
+ * giữ nguyên màu sắc của phần trước.
+ */
+function sendItemTitle(player, key, item) {
+	const nameParts = getItemNameRawtext(item);
+
+	// Lấy chuỗi gốc của key để biết nó có %s hay không. Script API không có hàm
+	// resolve .lang, nên ta không đọc được nội dung — thay vào đó dựng rawtext
+	// gồm [key-không-tham-số] + [tên item]. Với các key kết thúc bằng "%s",
+	// client sẽ render "%s" thành tên item khi ta truyền qua `with`; mà `with`
+	// không nhận object. Vì vậy ta TÁCH: dùng translate với chuỗi rỗng cho `%s`
+	// (Minecraft bỏ qua %s thiếu tham số thành chuỗi rỗng), rồi nối tên item.
+	player.sendMessage({
+			rawtext: [
+			{ translate: "shopkeeper.prefix" },
+			{ translate: key, with: [""] },
+			...nameParts,
+		]
+	});
+}
+
+/**
+ * Tên hiển thị của một item, theo thứ tự ưu tiên:
+ *   1. nameTag  (tên người chơi đặt — LUÔN thắng)
+ *   2. localizationKey (tên đã bản địa hoá, resolve qua .lang của vanilla/addon)
+ *   3. typeId   (fallback cuối, hiện dạng thô "item.red_bundle")
+ *
+ * Mọi truy cập thuộc tính đều bọc try/catch vì hàm này nhận CẢ ItemStack sống
+ * lẫn plain record:
+ *  - ItemStack invalid (entity nguồn chết) throw ở mọi property;
+ *  - ItemStack.localizationKey được đánh dấu @throws EngineError trong API.
+ * Nếu đọc thô không bọc, hàm ném ra ngoài → cả form không render được.
+ */
 function getItemDisplayName(item) {
 	if (!item) return "Unknown";
-	if (item.nameTag && item.nameTag.trim() !== "") {
-		return item.nameTag;
+
+	try {
+		if (typeof item.nameTag === "string" && item.nameTag.trim() !== "") {
+			return item.nameTag;
+		}
+	} catch (_) {}
+
+	// plainLocalizationKey tự bọc try/catch + có fallback qua item.type.
+	const lk = (() => { try { return plainLocalizationKey(item); } catch (_) { return null; } })();
+	if (lk) {
+		return { rawtext: [{ translate: lk }] };
 	}
-	if (item.localizationKey) {
-		return { rawtext: [{ translate: item.localizationKey }] };
+
+	try { return item.typeId || "Unknown"; } catch (_) { return "Unknown"; }
+}
+
+const PROGRESS_KEY = "shopkeeper:progress:";
+const DAILY_ORDER_PROGRESS_KEY = "shopkeeper:daily-orders:";
+
+function utcDateKey(now = new Date()) {
+	return now.toISOString().slice(0, 10);
+}
+
+function dailyOrderProgress(player, shopName, now = new Date()) {
+	const today = utcDateKey(now);
+	try {
+		const saved = JSON.parse(player.getDynamicProperty(DAILY_ORDER_PROGRESS_KEY + shopName) || "{}");
+		if (saved && saved.date === today && typeof saved.orderId === "string") {
+			return {
+				date: today,
+				orderId: saved.orderId,
+				progress: Math.max(0, Math.floor(Number(saved.progress) || 0)),
+				completed: saved.completed === true
+			};
+		}
+	} catch (e) {
+		log.err("flow", e, { action: "dailyOrderProgress", shopName });
 	}
-	return item.typeId || "Unknown";
+	return { date: today, orderId: "", progress: 0, completed: false };
+}
+
+function currentOrderProgress(player, shopName, order) {
+	const progress = dailyOrderProgress(player, shopName);
+	if (order && progress.date !== order.date) return { date: order.date, orderId: "", progress: 0, completed: false };
+	if (order && progress.orderId === order.path && order.id !== order.path) {
+		progress.orderId = order.id;
+		saveDailyOrderProgress(player, shopName, progress);
+	}
+	return progress;
+}
+
+function saveDailyOrderProgress(player, shopName, progress) {
+	try {
+		player.setDynamicProperty(DAILY_ORDER_PROGRESS_KEY + shopName, JSON.stringify(progress));
+		return true;
+	} catch (e) {
+		log.err("flow", e, { action: "saveDailyOrderProgress", shopName });
+		return false;
+	}
+}
+
+function itemIdentityMatches(a, b) {
+	if (!a || !b) return false;
+	try {
+		const left = a.clone();
+		const right = b.clone();
+		left.amount = 1;
+		right.amount = 1;
+		return itemMatches(left, right);
+	} catch (_) {
+		return itemMatches(a, b);
+	}
+}
+
+function removeMatchingAmount(inventory, template, count) {
+	let remaining = count;
+	for (let i = 0; i < inventory.size && remaining > 0; i++) {
+		const stack = inventory.getItem(i);
+		if (!itemIdentityMatches(stack, template)) continue;
+		const take = Math.min(stack.amount, remaining);
+		if (take >= stack.amount) inventory.setItem(i, undefined);
+		else { stack.amount -= take; inventory.setItem(i, stack); }
+		remaining -= take;
+	}
+	return remaining === 0;
+}
+
+function playerShopProgress(player, shopName) {
+	try {
+		const entry = JSON.parse(player.getDynamicProperty(PROGRESS_KEY + shopName) || "{}");
+		if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("Invalid progress");
+		if (!entry.quests || typeof entry.quests !== "object") entry.quests = {};
+		return entry;
+	} catch (e) {
+		log.err("flow", e, { action: "playerShopProgress", shopName });
+		return { purchases: 0, quests: {} };
+	}
+}
+
+// A price may exceed one physical stack (for example a 100% surcharge on 64).
+// Keep ItemStack itself valid and carry the required count separately.
+const ingredientAmounts = new WeakMap();
+function ingredientAmount(item) {
+	return item ? (ingredientAmounts.get(item) ?? item.amount ?? 1) : 0;
+}
+
+function discountedIngredients(ingredients, discount) {
+	if (!discount) return ingredients;
+	return ingredients.map(item => {
+		if (!item) return item;
+		const copy = typeof item.clone === "function" ? item.clone() : { ...item };
+		const required = discountedAmount(item.amount, discount);
+		let maxStack = 64;
+		try { if (Number.isInteger(copy.maxAmount) && copy.maxAmount > 0) maxStack = copy.maxAmount; } catch (_) {}
+		if (required <= maxStack) copy.amount = required;
+		ingredientAmounts.set(copy, required);
+		return copy;
+	});
+}
+
+function questStatus(entry, tradeNode, policy) {
+	const id = tradeNode.tradeId || tradeNode.namespace;
+	const mode = policy.questMode || "repeat";
+	const saved = entry.quests[id] ?? entry.quests[tradeNode.namespace] ?? 0;
+	const target = Number.isInteger(saved?.target) && saved.target > 0 ? saved.target : policy.questTarget;
+	if (mode === "repeat") return { progress: Math.max(0, Number(typeof saved === "object" ? saved.progress : saved) || 0), completed: false, target };
+	if (!saved || typeof saved !== "object") return { progress: 0, completed: false, target: policy.questTarget };
+	if (mode === "daily" && saved.date !== utcDateKey()) return { progress: 0, completed: false, target: policy.questTarget };
+	return { progress: Math.max(0, Number(saved.progress) || 0), completed: saved.completed === true, target };
+}
+
+function prepareQuestReward(player, shopName, tradeNode, sellItem, count) {
+	const policy = effectiveOfferPolicy(tradeNode);
+	if (!policy || Number(policy.questTarget) <= 0) return { ok: true, ids: [] };
+	const entry = playerShopProgress(player, shopName);
+	const status = questStatus(entry, tradeNode, policy);
+	if (status.completed) return { ok: true, ids: [] };
+	const quest = advanceQuest(status.progress, status.target, count);
+	const rewardCount = policy.questMode === "repeat" ? quest.rewards : Math.min(1, quest.rewards);
+	if (!rewardCount) return { ok: true, ids: [] };
+	return stageMailboxReward(player, sellItem, (sellItem.amount || 1) * rewardCount * (policy.questRewardStacks || 1), `quest:${shopName}`);
+}
+
+function recordSuccessfulTrades(player, shopName, tradeNode, sellItem, count, inventory, quiet = false, preparedReward = null) {
+	const entry = playerShopProgress(player, shopName);
+	entry.purchases = Math.max(0, Number(entry.purchases) || 0) + count;
+	const policy = effectiveOfferPolicy(tradeNode);
+	if (!policy) return;
+	const enabled = Number(policy.questTarget) > 0;
+	const id = tradeNode.tradeId || tradeNode.namespace;
+	const mode = policy.questMode || "repeat";
+	const status = questStatus(entry, tradeNode, policy);
+	const target = status.target;
+	const quest = !enabled || status.completed ? { progress: status.progress, rewards: 0 } : advanceQuest(status.progress, target, count);
+	if (enabled) {
+		if (mode === "repeat") entry.quests[id] = { progress: quest.rewards ? Math.min(quest.progress, policy.questTarget - 1) : quest.progress,
+			target: quest.rewards ? policy.questTarget : target };
+		else entry.quests[id] = { progress: Math.min(target, status.progress + count), target,
+			completed: quest.rewards > 0 || status.completed,
+			...(mode === "daily" ? { date: utcDateKey() } : {}) };
+	}
+	const rewardCount = mode === "repeat" ? quest.rewards : Math.min(1, quest.rewards);
+	let reward = preparedReward || { ok: true, ids: [] };
+	if (rewardCount > 0) {
+		if (!preparedReward) {
+			const expected = (sellItem.amount || 1) * rewardCount * (policy.questRewardStacks || 1);
+			reward = stageMailboxReward(player, sellItem, expected, `quest:${shopName}`);
+		}
+		if (!reward.ok) { if (!quiet) sendTitle(player, "shopkeeper.mailbox.write_error"); return { failed: 1, queued: 0 }; }
+	}
+	try {
+		player.setDynamicProperty(PROGRESS_KEY + shopName, JSON.stringify(entry));
+	} catch (e) {
+		// The sale has already committed. Keep and activate a staged reward even if
+		// progress persistence fails, so the player never loses the physical item.
+		if (reward.ids.length) deliverMailboxReward(player, reward.ids);
+		log.err("flow", e, { action: "recordSuccessfulTrades", shopName });
+		if (!quiet) sendTitle(player, "shopkeeper.mailbox.write_error");
+		return { failed: 1, queued: 0 };
+	}
+	if (rewardCount > 0) {
+		const delivery = deliverMailboxReward(player, reward.ids);
+		if (!quiet) {
+			if (delivery.failed) sendTitle(player, "shopkeeper.mailbox.write_error");
+			else if (delivery.queued) sendTitle(player, "shopkeeper.mailbox.queued", [String(delivery.queued)]);
+			else sendTitle(player, "shopkeeper.quest.complete", [String(rewardCount)]);
+		}
+		return delivery;
+	}
+	return { failed: 0, queued: 0 };
+}
+
+function activeTrade(rootName, tradeNode, link) {
+	const root = loadTradeRoot(rootName);
+	const node = (getNode(root, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+	if (!node) return null;
+	const policy = effectiveOfferPolicy(node);
+	if (!policy || !effectiveShopPolicy(root)) return null;
+	const previousStock = node.stockRemaining, previousRestock = node.restockAt;
+	const stock = availableStock(node, Date.now(), policy);
+	if ((node.stockRemaining !== previousStock || node.restockAt !== previousRestock) && !saveTradeRoot(rootName, root)) {
+		node.stockRemaining = previousStock;
+		node.restockAt = previousRestock;
+		return null;
+	}
+	return { root, node, stock, policy };
+}
+
+function stockDisplay(rootName, root, node) {
+	const policy = effectiveOfferPolicy(node);
+	if (!policy) return { rawtext: [] };
+	const previousStock = node.stockRemaining, previousRestock = node.restockAt;
+	const now = Date.now();
+	const remaining = availableStock(node, now, policy);
+	if ((node.stockRemaining !== previousStock || node.restockAt !== previousRestock) && !saveTradeRoot(rootName, root)) {
+		node.stockRemaining = previousStock;
+		node.restockAt = previousRestock;
+		return { rawtext: [{ translate: "shopkeeper.policy.save.failed" }] };
+	}
+	if (!Number.isFinite(remaining)) return { rawtext: [{ translate: "shopkeeper.stock.unlimited" }] };
+	const rawtext = [{ translate: "shopkeeper.stock.count", with: [String(remaining), String(policy.stockMax)] }];
+	const next = restockTime(node, now, policy);
+	if (next !== null) rawtext.push({ text: "\n" }, { translate: "shopkeeper.stock.refill", with: [String(Math.ceil((next - now) / 60000)), new Date(next).toISOString().replace("T", " ").slice(0, 16)] });
+	return { rawtext };
+}
+
+function showOutOfStock(player, trade) {
+	const next = restockTime(trade.node, Date.now(), trade.policy);
+	if (next === null) return sendTitle(player, "shopkeeper.stock.empty");
+	sendTitle(player, "shopkeeper.stock.empty.eta", [String(Math.ceil((next - Date.now()) / 60000)), new Date(next).toISOString().replace("T", " ").slice(0, 16)]);
+}
+
+function matchingGroup(player, policy) {
+	if (!player || !policy?.groups?.length) return null;
+	let selected = null;
+	for (const group of policy.groups) {
+		let matches = false;
+		try {
+			if (group.source === "tag") matches = player.hasTag(group.value);
+			else {
+				const score = mc.world.scoreboard.getObjective(group.value)?.getScore(player);
+				matches = Number.isInteger(score) && score >= group.min && score <= group.max;
+			}
+		} catch (_) {}
+		if (!matches) continue;
+		if (group.deny) return group;
+		if (!selected || group.priority > selected.priority || (group.priority === selected.priority && group.id < selected.id)) selected = group;
+	}
+	return selected;
+}
+
+function linkedEventIds(offerPolicy) {
+	return Array.isArray(offerPolicy?.calendarIds) ? offerPolicy.calendarIds : offerPolicy?.calendarId ? [offerPolicy.calendarId] : [];
+}
+
+function activeOfferEvent(offerPolicy, now = Date.now()) {
+	let selected = null;
+	for (const id of linkedEventIds(offerPolicy)) {
+		try {
+			const event = policyStore.get("event", id, now)?.data;
+			if (!event || !eventWindow(event, now)?.active) continue;
+			if (!selected || event.priority > selected.event.priority || (event.priority === selected.event.priority && id < selected.id)) {
+				selected = { id, event };
+			}
+		} catch (_) {}
+	}
+	return selected?.event || null;
+}
+
+function effectiveReduction(player, shopName, root, node, path, dailyNamespace, purchasesOverride) {
+	const shopPolicy = effectiveShopPolicy(root);
+	const offerPolicy = effectiveOfferPolicy(node);
+	if (!shopPolicy || !offerPolicy) return 0;
+	const purchases = purchasesOverride === undefined ? playerShopProgress(player, shopName).purchases : purchasesOverride;
+	const special = shopPolicy.dailySpecialEnabled && (dailyNamespace === undefined ? getDailySpecialNamespace(shopName, root) : dailyNamespace) === path;
+	return policyDiscount(shopPolicy, purchases, matchingGroup(player, shopPolicy)?.discount || 0,
+		activeOfferEvent(offerPolicy)?.discount || 0, special);
+}
+
+function tradeAccessStatus(root, node, player, now = Date.now()) {
+	const shopPolicy = effectiveShopPolicy(root);
+	const offerPolicy = effectiveOfferPolicy(node);
+	if (!shopPolicy || !offerPolicy) return "policy";
+	const eventOpen = !linkedEventIds(offerPolicy).length || !!activeOfferEvent(offerPolicy, now);
+	return tradeAccessReason(shopPolicy, offerPolicy, root.totalSales, now, eventOpen,
+		!!matchingGroup(player, shopPolicy)?.deny);
+}
+
+function isTradeOpen(root, node, player, now = Date.now()) {
+	return tradeAccessStatus(root, node, player, now) === "open";
+}
+
+function fixedDailyChoice(shopName, kind, choices) {
+	const now = Date.now();
+	const date = utcDateKey(new Date(now));
+	const key = `shopkeeper:rotation:${kind}:${shopName}`;
+	try {
+		const old = JSON.parse(mc.world.getDynamicProperty(key) || "null");
+		if (old?.date === date) {
+			if (old.id !== null || choices.length === 0) {
+				const choice = choices.find(candidate => candidate.id === old.id);
+				if (!choice || (old.ingredientKey && (old.ingredientKey !== itemKeyOf(choice.ingredient) || old.rewardKey !== itemKeyOf(choice.reward)))) return null;
+				return old.target ? { ...choice, target: old.target, date } : { ...choice, date };
+			}
+		}
+		// A missing storage entity can make the list empty temporarily. Never
+		// freeze that transient state as today's permanent "no order".
+		if (choices.length === 0) return null;
+		const picked = dailyOrderCandidate(`${shopName}:${kind}`, choices, new Date(now));
+		if (!picked) return null;
+		const raw = JSON.stringify({ date, id: picked?.id || null, target: picked?.target || null,
+			ingredientKey: picked?.ingredient ? itemKeyOf(picked.ingredient) : null,
+			rewardKey: picked?.reward ? itemKeyOf(picked.reward) : null });
+		mc.world.setDynamicProperty(key, raw);
+		if (mc.world.getDynamicProperty(key) !== raw) return null;
+		return picked ? { ...picked, date } : null;
+	} catch (e) {
+		log.err("trade", e, { action: "fixedDailyChoice", shopName, kind });
+		return null;
+	}
+}
+
+function getDailySpecialNamespace(shopName, root) {
+	if (!effectiveShopPolicy(root)?.dailySpecialEnabled) return null;
+	const namespaces = [];
+	const shopNamespace = String(shopName).toLowerCase();
+	function collect(node, parentPath = "") {
+		for (const child of node?.children || []) {
+			const path = parentPath ? `${parentPath}/${child.namespace}` : child.namespace;
+			if (child.type === "item" && effectiveOfferPolicy(child)?.dailySpecialEligible && isTradeOpen(root, child)) namespaces.push(`${shopNamespace}:${path}`);
+			else if (child.children) collect(child, path);
+		}
+	}
+	collect(root);
+	const selected = fixedDailyChoice(shopName, "special", namespaces.map(id => ({ id })));
+	return selected ? selected.id.slice(shopNamespace.length + 1) : null;
+}
+
+function getDailyOrder(shopName, root, player) {
+	if (!effectiveShopPolicy(root)?.dailyOrderEnabled) return null;
+	const candidates = [];
+	function collect(node, parentPath = "") {
+		for (const child of node?.children || []) {
+			const path = parentPath ? `${parentPath}/${child.namespace}` : child.namespace;
+			if (child.type === "item") {
+				const policy = effectiveOfferPolicy(child);
+				const slot = Number(child.dailyOrderIngredientSlot);
+				const target = Number(policy?.dailyOrderTarget);
+				if (policy?.dailyOrderEnabled !== true || !Number.isInteger(slot) || slot < 1 || slot > 9 || !Number.isInteger(target) || target < 1 || !isTradeOpen(root, child)) continue;
+				const storageName = child.storage ?? shopName;
+				const offset = child.storageOffset || 0;
+				// Delivery and NBT matching require real ItemStacks; display records
+				// from the DP cache cannot be cloned or prove hidden item identity.
+				let reward = null, ingredient = null;
+				try { reward = Storage.getLive(player, storageName, offset); } catch (_) {}
+				try { ingredient = Storage.getLive(player, storageName, offset + slot); } catch (_) {}
+				if (!reward || !ingredient) continue;
+				candidates.push({ id: child.tradeId || path, path, node: child, storageName, offset, reward, ingredient, target });
+			} else if (Array.isArray(child.children)) {
+				collect(child, path);
+			}
+		}
+	}
+	collect(root);
+	const selected = fixedDailyChoice(shopName, "order", candidates);
+	return selected && isTradeOpen(root, selected.node, player) ? selected : null;
+}
+
+function openDailyOrderBoard(player, shopName) {
+	const root = loadTradeRoot(shopName);
+	if (!root) return;
+	const order = getDailyOrder(shopName, root, player);
+	const progress = currentOrderProgress(player, shopName, order);
+	const form = new ActionFormData().title({ translate: "shopkeeper.daily.order.title" });
+	if (!order) {
+		form.body({ rawtext: [{ translate: "shopkeeper.daily.order.none" }] });
+		form.button({ translate: "shopkeeper.back" });
+		_guardForm(form.show(player), "dailyOrderBoard.empty");
+		return;
+	}
+	const remaining = Math.max(0, order.target - (progress.orderId === order.id ? progress.progress : 0));
+	const body = [
+		{ translate: "shopkeeper.daily.order.requested.label" }, { text: " " }, ...getItemNameRawtext(order.ingredient),
+		{ text: "\n" }, { translate: "shopkeeper.daily.order.progress", with: [String(progress.orderId === order.id ? progress.progress : 0), String(order.target)] },
+		{ text: "\n" }, { translate: "shopkeeper.daily.order.remaining", with: [String(remaining)] },
+		{ text: "\n" }, { translate: "shopkeeper.daily.order.reward.label" }, { text: " " }, ...getItemNameRawtext(order.reward)
+	];
+	if (progress.completed) body.push({ text: "\n" }, { translate: "shopkeeper.daily.order.already.completed" });
+	form.body({ rawtext: body });
+	form.button({ translate: progress.completed ? "shopkeeper.daily.order.already.completed" : "shopkeeper.daily.order.deliver" });
+	_guardForm(form.show(player).then(res => {
+		if (!isPlayerValid(player) || res.canceled || res.selection !== 0 || progress.completed) return;
+		promptDailyOrderDelivery(player, shopName, order.id, order.date);
+	}), "dailyOrderBoard");
+}
+
+function promptDailyOrderDelivery(player, shopName, expectedOrderId, expectedDate) {
+	const root = loadTradeRoot(shopName);
+	const order = root && getDailyOrder(shopName, root, player);
+	if (!order || order.id !== expectedOrderId || order.date !== expectedDate) return openDailyOrderBoard(player, shopName);
+	const progress = currentOrderProgress(player, shopName, order);
+	if (progress.completed) {
+		sendTitle(player, "shopkeeper.daily.order.already.completed");
+		return;
+	}
+	const form = new ModalFormData().title({ translate: "shopkeeper.daily.order.title" })
+		.textField({ translate: "shopkeeper.daily.order.amount.prompt" }, "1", { defaultValue: "1" });
+	_guardForm(form.show(player).then(res => {
+		if (!isPlayerValid(player) || res.canceled) return;
+		const amount = Number(res.formValues?.[0]);
+		if (!Number.isInteger(amount) || amount < 1) {
+			sendTitle(player, "shopkeeper.daily.order.amount.invalid");
+			return;
+		}
+		const latestRoot = loadTradeRoot(shopName);
+		const currentOrder = latestRoot && getDailyOrder(shopName, latestRoot, player);
+		const currentProgress = currentOrderProgress(player, shopName, currentOrder);
+		if (!currentOrder || currentOrder.id !== expectedOrderId || currentOrder.date !== expectedDate || currentProgress.completed) {
+			sendTitle(player, currentProgress.completed ? "shopkeeper.daily.order.already.completed" : "shopkeeper.daily.order.none");
+			return;
+		}
+		if (utcDateKey() !== expectedDate) return openDailyOrderBoard(player, shopName);
+		const needed = Math.max(0, currentOrder.target - (currentProgress.orderId === currentOrder.id ? currentProgress.progress : 0));
+		const accepted = Math.min(amount, needed);
+		const inventory = player.getComponent("minecraft:inventory").container;
+		let available = 0;
+		for (let i = 0; i < inventory.size; i++) {
+			const stack = inventory.getItem(i);
+			if (itemIdentityMatches(stack, currentOrder.ingredient)) available += stack.amount;
+		}
+		if (available < accepted) {
+			sendTitle(player, "shopkeeper.daily.order.amount.insufficient");
+			return;
+		}
+		const reward = accepted === needed
+			? stageMailboxReward(player, currentOrder.reward, currentOrder.reward.amount || 1, `order:${shopName}`)
+			: { ok: true, ids: [] };
+		if (!reward.ok) { sendTitle(player, "shopkeeper.mailbox.stopped"); return; }
+		if (!removeMatchingAmount(inventory, currentOrder.ingredient, accepted)) {
+			for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+			sendTitle(player, "shopkeeper.daily.order.amount.insufficient");
+			return;
+		}
+		const next = {
+			date: expectedDate, orderId: currentOrder.id,
+			progress: (currentProgress.orderId === currentOrder.id ? currentProgress.progress : 0) + accepted,
+			completed: false
+		};
+		if (next.progress >= currentOrder.target) {
+			next.progress = currentOrder.target;
+			next.completed = true;
+		}
+		if (!saveDailyOrderProgress(player, shopName, next)) {
+			for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+			const result = addItemCountSafe(inventory, currentOrder.ingredient, accepted);
+			const spawned = spawnLeftovers(player, result.leftovers);
+			const missing = result.failed + result.uncertain + result.leftovers.reduce((n, item) => n + item.amount, 0) - spawned;
+			if (missing) reportUndeliveredReward(player, "orderRefund", missing);
+			return;
+		}
+		if (next.completed) {
+			const delivery = deliverMailboxReward(player, reward.ids);
+			if (delivery.failed) sendTitle(player, "shopkeeper.mailbox.write_error");
+			else if (delivery.queued) sendTitle(player, "shopkeeper.mailbox.queued", [String(delivery.queued)]);
+			else player.sendMessage({ rawtext: [
+				{ translate: "shopkeeper.prefix" },
+				{ translate: "shopkeeper.daily.order.delivery.completed" },
+				...getItemNameRawtext(currentOrder.reward)
+			] });
+		} else {
+			sendTitle(player, "shopkeeper.daily.order.delivery.progress", [String(accepted), String(next.progress), String(currentOrder.target)]);
+		}
+		openDailyOrderBoard(player, shopName);
+	}), "dailyOrderDelivery");
+}
+
+function checkTradeAccess(player, trade) {
+	const status = tradeAccessStatus(trade.root, trade.node, player);
+	if (status === "open") return true;
+	if (status === "season") { sendTitle(player, "shopkeeper.season.closed"); return false; }
+	if (status === "level") {
+		sendTitle(player, "shopkeeper.level.locked", [String(effectiveOfferPolicy(trade.node).requiredLevel)]); return false;
+	}
+	if (status === "event") {
+		const offerPolicy = effectiveOfferPolicy(trade.node);
+		let next = null;
+		for (const id of linkedEventIds(offerPolicy)) {
+			try {
+				const start = eventWindow(policyStore.get("event", id)?.data)?.nextStart;
+				if (start && (!next || start < next)) next = start;
+			} catch (_) {}
+		}
+		if (next) sendTitle(player, "shopkeeper.event.opens", [new Date(next).toISOString().replace("T", " ").slice(0, 16)]);
+		else sendTitle(player, "shopkeeper.event.closed");
+		return false;
+	}
+	sendTitle(player, "shopkeeper.policy.blocked");
+	return false;
+}
+
+function commitSale(rootName, trade, count) {
+	const previousStock = trade.node.stockRemaining;
+	const previousSales = trade.root.totalSales;
+	if (Number.isFinite(trade.stock)) trade.node.stockRemaining = Math.max(0, trade.stock - count);
+	trade.root.totalSales = Math.max(0, Number(trade.root.totalSales) || 0) + count;
+	if (saveTradeRoot(rootName, trade.root)) return true;
+	trade.node.stockRemaining = previousStock;
+	trade.root.totalSales = previousSales;
+	return false;
+}
+
+function getItemNameRawtext(item) {
+	const name = getItemDisplayName(item);
+	if (typeof name === "string") return [{ text: name }];
+	if (name?.rawtext && Array.isArray(name.rawtext)) return name.rawtext;
+	if (name?.translate) return [name];
+	return [{ text: "Unknown" }];
 }
 
 function selectItemUi(player, shopId, link) {
+	log.open("selectItemUi", { player: player.name, shopId, link });
 	selectItemFromInventory(player, null, (invIndex) => {
 		if (invIndex === null) {
 			// For Vật phẩm (item) shop, on cancel during choose: if no child yet, do nothing (avoid folder).
 			// Only fallback to folder for non-item or if child exists.
 			const r = loadTradeRoot(shopId);
-			const isItem = r && r.shop_type === "item";
+			// Chỉ shop "Vật phẩm" mới quay lại UI trade. Shop Thư mục Set là dạng
+			// lưới nên phải mở folderSetUi, không được rơi vào enhancedTradeUi.
+			const isItem = isItemShopRoot(r);
+			const isSet = !!(r && r.shop_type === "folderSet");
 			if (isItem && r.children && r.children.length > 0) {
 				const ch = r.children[0];
 				enhancedTradeUi(player, shopId, ch, "");
+			} else if (isSet) {
+				folderSetUi(player, shopId, "", 0);
 			} else if (!isItem) {
 				folderUi(player, shopId, "");
 			}
@@ -488,6 +1613,8 @@ function selectItemUi(player, shopId, link) {
 			data.children.push(ch);
 		}
 		if (ch.storageOffset === undefined) ch.storageOffset = 0;
+		if (!ch.tradeId) ch.tradeId = newTradeId();
+		if (!ch.offerPolicyId) ch.offerPolicyId = "default";
 		saveTradeRoot(shopId, data);
 		Storage.set(player, shopId, ch.storageOffset + 0, item.clone());
 		sendTitle(player, "shopkeeper.item.added");
@@ -500,10 +1627,228 @@ function selectItemUi(player, shopId, link) {
 	});
 }
 
+const toolEntityUseTick = new WeakMap();
+const toolBlockUseTick = new WeakMap();
+const pendingTradeImports = new WeakMap();
+
+function isContainerBlock(block) {
+	const id = block?.typeId || "";
+	return id === "minecraft:chest" || id === "minecraft:trapped_chest" || id === "minecraft:barrel" || id.endsWith("_shulker_box");
+}
+
+mc.world.beforeEvents.playerInteractWithBlock.subscribe(ev => {
+	const { player, block, itemStack } = ev;
+	if (!player?.hasTag("admin") || itemStack?.typeId !== "shopkeeper:tool") return;
+	toolBlockUseTick.set(player, mc.system.currentTick);
+	const importState = pendingTradeImports.get(player);
+	if (!isContainerBlock(block) || !importState) return;
+	ev.cancel = true;
+	if (importState.phase !== "awaitingContainer") return sendTitle(player, "shopkeeper.tool.import.ready");
+	mc.system.runTimeout(() => {
+		try {
+			if (pendingTradeImports.get(player)?.phase !== "awaitingContainer") return;
+			const container = block.getComponent("inventory")?.container;
+			const items = Array.from({ length: 10 }, (_, slot) => container?.getItem(slot)?.clone() ?? null);
+			if (!items[0]) return sendTitle(player, "shopkeeper.item.notfound");
+			pendingTradeImports.set(player, { phase: "awaitingShop", items });
+			sendTitle(player, "shopkeeper.tool.import.ready");
+		} catch (error) {
+			log.err("ui", error, { action: "toolImport.readContainer", player: player.name });
+		}
+	}, 1);
+});
+
+function storeImportedTrade(player, rootName, link, items, setSlot) {
+	if (!player.hasTag("admin") || !items?.[0]) return;
+	const root = loadTradeRoot(rootName);
+	const node = root && getNode(root, link);
+	if (!node) return;
+	const offset = getFreeOffset(root, rootName);
+	if (offset + 9 > STORAGE_MAX_SLOT) return sendTitle(player, "shopkeeper.storage.full");
+	let trade;
+	if (setSlot !== undefined) {
+		if (!node.children) node.children = [];
+		if (node.children.some(child => child.slot === setSlot)) return;
+		trade = { type: "item", slot: setSlot, namespace: nextChildNamespace(node.children, "trade"), tradeId: newTradeId(), offerPolicyId: "default", display_name: getItemDisplayName(items[0]), storage: rootName, storageOffset: offset };
+		node.children.push(trade);
+	} else {
+		trade = { type: "item", namespace: nextChildNamespace(node.children, "trade"), tradeId: newTradeId(), offerPolicyId: "default", display_name: getItemDisplayName(items[0]), storage: rootName, storageOffset: offset };
+		node.children = node.children || [];
+		node.children.push(trade);
+	}
+	if (!saveTradeRoot(rootName, root)) return;
+	const storageName = trade.storage ?? rootName;
+	for (let i = 0; i < 10; i++) Storage.set(player, storageName, offset + i, items[i]?.clone());
+	sendTitle(player, "shopkeeper.trade.item.created");
+}
+
+function importFolderUi(player, rootName, link, items, page = 0, back = null) {
+	const root = loadTradeRoot(rootName);
+	const node = root && getNode(root, link);
+	if (!node) return;
+	const children = node.children || [];
+	const maxPage = Math.max(0, Math.ceil(children.length / 28) - 1);
+	page = Math.max(0, Math.min(page, maxPage));
+	const form = new ChestFormData("54").title(maxPage ? `${node.display_name ?? rootName} §8(${page + 1}/${maxPage + 1})` : node.display_name ?? rootName);
+	applyFolderPattern(form);
+	const inventory = player.getComponent("minecraft:inventory")?.container;
+	const inventoryCounts = new Map();
+	if (inventory) for (let i = 0; i < inventory.size; i++) {
+		const item = inventory.getItem(i);
+		if (item) {
+			const key = JSON.stringify(normalizeItem(item));
+			inventoryCounts.set(key, (inventoryCounts.get(key) || 0) + item.amount);
+		}
+	}
+	for (let i = page * 28; i < Math.min(children.length, (page + 1) * 28); i++) {
+		const child = children[i];
+		const row = Math.floor((i - page * 28) / 7) + 1;
+		const col = (i - page * 28) % 7 + 1;
+		const slot = row * 9 + col;
+		if (child.type === "category" || child.type === "folderSet") {
+			form.button(slot, child.display_name ?? child.namespace, child.sub_name || "", child.texture || (child.type === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest"), 1, 0, child.glint ?? false);
+		} else if (child.type === "item") {
+			const storage = child.storage ?? rootName;
+			const offset = child.storageOffset || 0;
+			const all = Storage.getDisplayData(storage) || {};
+			const sell = _wrapDisplay(all[String(offset)]);
+			if (sell) {
+				const lore = getDisplayLore(sell, storage, offset);
+				lore.rawtext.push({ text: "\n" }, ...stockDisplay(rootName, root, child).rawtext);
+				const localCounts = new Map(inventoryCounts);
+				const childPath = link ? `${link}/${child.namespace}` : child.namespace;
+				const dailyNamespace = getDailySpecialNamespace(rootName, root);
+				const reduction = effectiveReduction(player, rootName, root, child, childPath, dailyNamespace);
+				for (let i = 1; i <= 9; i++) {
+					const ingredient = _wrapDisplay(all[String(offset + i)]);
+					if (!ingredient) continue;
+					const key = JSON.stringify(normalizeItem(ingredient));
+					const required = discountedAmount(ingredient.amount ?? 1, reduction);
+					const available = localCounts.get(key) || 0;
+					const missing = Math.max(0, required - available);
+					localCounts.set(key, Math.max(0, available - required));
+					lore.rawtext.push(...getStatusRaw({ ...ingredient, amount: required }, missing).rawtext);
+				}
+				form.button(slot, getItemDisplayName(sell), lore, sell.typeId, sell.amount ?? 1, getDisplayDurability(sell), hasGlint(sell));
+			}
+		}
+	}
+	if (back) form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
+	form.button(49, "✓", { translate: "shopkeeper.tool.import.apply" }, "textures/ui/confirm", 1);
+	form.button(51, { translate: "shopkeeper.tool.import.cancel" }, { translate: "shopkeeper.tool.import.cancel" }, "textures/ui/cancel", 1);
+	if (page > 0) form.button(45, { translate: "shopkeeper.prevpage" }, { rawtext: [{ translate: "shopkeeper.prevpage.hint" }] }, "textures/ui/arrow_left", 1);
+	if (page < maxPage) form.button(53, { translate: "shopkeeper.nextpage" }, { rawtext: [{ translate: "shopkeeper.nextpage.hint" }] }, "textures/ui/arrow_right", 1);
+	_guardForm(form.show(player).then(res => {
+		if (res.canceled) return;
+		if (res.selection === 51) return;
+		if (res.selection === 49) { storeImportedTrade(player, rootName, link, items); return importFolderUi(player, rootName, link, items, page, back); }
+		if (res.selection === 47 && back) return back();
+		if (res.selection === 45 && page > 0) return importFolderUi(player, rootName, link, items, page - 1, back);
+		if (res.selection === 53 && page < maxPage) return importFolderUi(player, rootName, link, items, page + 1, back);
+		const row = Math.floor(res.selection / 9), col = res.selection % 9;
+		if (row < 1 || row > 4 || col < 1 || col > 7) return;
+		const child = children[page * 28 + (row - 1) * 7 + col - 1];
+		if (!child || (child.type !== "category" && child.type !== "folderSet")) return;
+		const next = link ? `${link}/${child.namespace}` : child.namespace;
+		const parent = () => importFolderUi(player, rootName, link, items, page, back);
+		if (child.type === "folderSet") return folderSetUi(player, rootName, next, 0, makeImportContext(player, rootName, next, items, parent));
+		importFolderUi(player, rootName, next, items, 0, parent);
+	}), "toolImportFolderUi");
+}
+
+function makeImportContext(player, rootName, link, items, back) {
+	return {
+		back,
+		openFolder(nextLink) { const previous = () => folderSetUi(player, rootName, link, 0, makeImportContext(player, rootName, link, items, back)); importFolderUi(player, rootName, nextLink, items, 0, previous); },
+		openSet(nextLink, page) { const previous = () => folderSetUi(player, rootName, link, page, makeImportContext(player, rootName, link, items, back)); folderSetUi(player, rootName, nextLink, 0, makeImportContext(player, rootName, nextLink, items, previous)); },
+		addSet(targetLink, slot) { storeImportedTrade(player, rootName, targetLink, items, slot); folderSetUi(player, rootName, targetLink, Math.floor(slot / 45), makeImportContext(player, rootName, targetLink, items, back)); }
+	};
+}
+
+function beginTradeImport(player, rootName) {
+	const pending = pendingTradeImports.get(player);
+	if (pending?.phase !== "awaitingShop") return false;
+	pendingTradeImports.delete(player);
+	const { items } = pending;
+	const root = loadTradeRoot(rootName);
+	if (!root) return true;
+	if (isItemShopRoot(root)) {
+		const form = new ActionFormData().title({ translate: "shopkeeper.create.item" })
+			.body({ rawtext: getItemNameRawtext(items[0]) })
+			.button({ translate: "shopkeeper.tool.import.apply" }).button({ translate: "shopkeeper.tool.import.cancel" });
+		_guardForm(form.show(player).then(answer => {
+			if (answer.selection !== 0) return;
+			const node = getNode(root, "");
+			const trade = (node.children || []).find(child => child.type === "item");
+			if (trade) {
+				const offset = trade.storageOffset || 0;
+				for (let i = 0; i < 10; i++) Storage.set(player, trade.storage ?? rootName, offset + i, items[i]?.clone());
+				trade.display_name = getItemDisplayName(items[0]);
+				if (saveTradeRoot(rootName, root)) sendTitle(player, "shopkeeper.sellitem.changed");
+			} else storeImportedTrade(player, rootName, "", items);
+		}), "toolImportItemShop");
+	} else if (root.shop_type === "folderSet") {
+		folderSetUi(player, rootName, "", 0, makeImportContext(player, rootName, "", items, null));
+	} else importFolderUi(player, rootName, "", items);
+	return true;
+}
+
+function toolMenuUi(player) {
+	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
+	const importState = pendingTradeImports.get(player);
+	const form = new ActionFormData()
+		.title({ translate: "shopkeeper.tool.menu.title" })
+		.button({ translate: "shopkeeper.tool.menu.spawn_egg" })
+		.button({ translate: "shopkeeper.tool.menu.manager" })
+		.button(importState
+			? { rawtext: [{ translate: "shopkeeper.tool.menu.add_chest" }, { text: "\n" }, { translate: "shopkeeper.tool.menu.cancel_hint" }] }
+			: { translate: "shopkeeper.tool.menu.add_chest" })
+		.button({ translate: "shopkeeper.mailbox.open" })
+		.button({ translate: "shopkeeper.mailbox.admin_title" });
+	_guardForm(form.show(player).then(result => {
+		if (result.canceled) return;
+		if (result.selection === 0) {
+			try {
+				const inventory = player.getComponent("minecraft:inventory")?.container;
+				if (!inventory) return;
+				const result = addItemCountSafe(inventory, new mc.ItemStack("minecraft:npc_spawn_egg", 1), 1);
+				const spawned = spawnLeftovers(player, result.leftovers);
+				if (result.added + spawned !== 1) reportUndeliveredReward(player, "toolMenu.spawnEgg", 1);
+			} catch (error) {
+				log.err("ui", error, { action: "toolMenu.spawnEgg", player: player.name });
+			}
+			return;
+		}
+		if (result.selection === 1) return shopManagerUi(player, 0, "", () => toolMenuUi(player));
+		if (result.selection === 2) {
+			if (pendingTradeImports.has(player)) {
+				pendingTradeImports.delete(player);
+				sendTitle(player, "shopkeeper.tool.import.cancelled");
+			} else {
+				pendingTradeImports.set(player, { phase: "awaitingContainer" });
+				sendTitle(player, "shopkeeper.tool.import.prompt");
+			}
+		}
+		if (result.selection === 3) return openMailboxUi(player, { back: () => toolMenuUi(player) });
+		if (result.selection === 4) return openMailboxAdminUi(player, { back: () => toolMenuUi(player) });
+	}), "toolMenu");
+}
+
+mc.world.beforeEvents.itemUse.subscribe(ev => {
+	const player = ev.source;
+	if (!player?.hasTag("admin") || ev.itemStack?.typeId !== "shopkeeper:tool") return;
+	const useTick = mc.system.currentTick;
+	mc.system.runTimeout(() => {
+		if (toolEntityUseTick.get(player) === useTick || toolBlockUseTick.get(player) === useTick) return;
+		toolMenuUi(player);
+	}, 1);
+});
+
 mc.world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
 	const player = ev.player;
 	const npc = ev.target;
 	const item = ev.itemStack;
+	if (npc.typeId === "minecraft:npc" && item?.typeId === "shopkeeper:tool") toolEntityUseTick.set(player, mc.system.currentTick);
 	if (npc.typeId !== "minecraft:npc") return;
 	const shopTag = npc.getTags().find(tag => tag.startsWith("shopkeeper:"));
 	if (shopTag) {
@@ -511,6 +1856,11 @@ mc.world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
 		let shopName = shopTag.replace("shopkeeper:", "");
 		if (shopName.includes(":")) {
 			shopName = shopName.split(":")[0];
+		}
+		if (player.hasTag("admin") && pendingTradeImports.get(player)?.phase === "awaitingShop") {
+			ev.cancel = true;
+			mc.system.run(() => beginTradeImport(player, shopName));
+			return;
 		}
 			// For admin with "ngối" (sneaking/sitting), do not cancel the event and do not open the shop UI
 		if (player.hasTag("admin") && player.isSneaking) {
@@ -548,97 +1898,104 @@ mc.world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
 				} else {
 					sendTitle(player, "shopkeeper.sellitem.missing");
 				}
-			} else {
-				// Folder / category style (or multi-item): show the list browser
-				folderUi(player, shopName, "");
-			}
+		} else if (root.shop_type === "folderSet") {
+			// Shop "Thư mục Set": 54-slot chest, 45 slot set mỗi trang
+			folderSetUi(player, shopName, "", 0);
+		} else {
+			// Folder / category style (or multi-item): show the list browser
+			folderUi(player, shopName, "");
+		}
 		});
 		return;
 	}
-	if (!player.hasTag("admin") || !item || item.typeId !== "minecraft:stick") return;
+	if (!player.hasTag("admin") || !item || item.typeId !== "shopkeeper:tool") return;
 	ev.cancel = true;
 	mc.system.run(() => {
-		new ModalFormData()
-			.title({ translate: "shopkeeper.setup.title" })
-			.dropdown({ translate: "shopkeeper.setup.type.label" }, ["Vật phẩm", "Thư mục"])
-			.textField({ translate: "shopkeeper.setup.tag.label" }, "", { defaultValue: "" })
-			.textField({ translate: "shopkeeper.setup.npcname.label" }, "", { defaultValue: "" })
-			.show(player)
-			.then(res => {
-				if (res.canceled) return;
-				const shopType = res.formValues[0];
-				const rawTag = res.formValues[1]?.trim();
-				const displayName = res.formValues[2]?.trim();
-				if (!rawTag || !/^[a-zA-Z0-9_]+$/.test(rawTag)) {
-					sendTitle(player, "shopkeeper.tag.invalid");
-					return;
+	_guardForm(new ModalFormData()
+		.title({ translate: "shopkeeper.setup.title" })
+		.dropdown({ translate: "shopkeeper.setup.type.label" }, [
+			{ translate: "shopkeeper.setup.type.item" },
+			{ translate: "shopkeeper.setup.type.folder" },
+			{ translate: "shopkeeper.setup.type.folderset" }
+		])
+		.textField({ translate: "shopkeeper.setup.tag.label" }, "", { defaultValue: "" })
+		.show(player)
+		.then(res => {
+			if (res.canceled) return;
+			const shopType = res.formValues[0];
+			const rawTag = res.formValues[1]?.trim();
+			if (!rawTag || !/^[a-zA-Z0-9_]+$/.test(rawTag)) {
+				sendTitle(player, "shopkeeper.tag.invalid");
+				return;
+			}
+			const existingRoot = loadTradeRoot(rawTag);
+			// Giữ nguyên shop_type thật của data khi gắn thêm NPC cho shop sẵn có
+			// (trước đây: root folderSet bị hạ về "folder" → UI sai loại).
+			const actualType = existingRoot
+				? (existingRoot.shop_type === "item" ? "item" : existingRoot.shop_type === "folderSet" ? "folderSet" : "folder")
+				: (shopType === 0 ? "item" : shopType === 2 ? "folderSet" : "folder");
+			const typeStr = actualType;
+			const finalTag = `shopkeeper:${rawTag}:${typeStr}`;
+			npc.addTag(finalTag);
+			if (!existingRoot) {
+				const root = {
+					namespace: "root",
+					shopId: `s_${rawTag}`,
+					shopPolicyId: "default",
+					display_name: "Shop",
+					children: [],
+					shop_type: shopType === 0 ? "item" : shopType === 2 ? "folderSet" : "folder"
+				};
+				saveTradeRoot(rawTag, root);
+			}
+			if (!existingRoot) {
+				if (shopType === 0) {
+					selectItemUi(player, rawTag);
+				} else if (shopType === 1) {
+					sendTitle(player, "shopkeeper.folder.shop.created", [rawTag]);
+				} else if (shopType === 2) {
+					sendTitle(player, "shopkeeper.folderset.shop.created", [rawTag]);
+					// Mở ngay UI set (toàn slot "+") để admin bắt đầu đặt item
+					mc.system.run(() => folderSetUi(player, rawTag, "", 0));
 				}
-				const existingRoot = loadTradeRoot(rawTag);
-				const actualType = existingRoot
-					? (existingRoot.shop_type === "item" ? "item" : "folder")
-					: (shopType === 0 ? "item" : "folder");
-				const typeStr = actualType;
-				const finalTag = `shopkeeper:${rawTag}:${typeStr}`;
-				npc.addTag(finalTag);
-				npc.nameTag = displayName || "§eShopkeeper";
-				if (!existingRoot) {
-					const root = {
-						namespace: "root",
-						display_name: displayName || "Shop",
-						children: [],
-						shop_type: shopType === 0 ? "item" : "folder"
-					};
-					saveTradeRoot(rawTag, root);
-				}
-				if (!existingRoot) {
-					if (shopType === 0) {
-						selectItemUi(player, rawTag);
-					} else if (shopType === 1) {
-						sendTitle(player, "shopkeeper.folder.shop.created", [rawTag]);
-					}
-				} else {
+			} else {
 					// Reusing existing shop tag for additional NPC/entity for the same shop.
 					// Do not force selectItemUi again. Use actual type from data for the tag.
 					player.sendMessage({
 						rawtext: [{ translate: "shopkeeper.npc.assigned", with: [rawTag, typeStr] }]
 					});
 				}
-			});
+			}), "shopSetup");
 	});
 
 });
 
-function createCategory(player, rootName, parentLink) {
-	new ModalFormData()
+function createCategory(player, rootName, parentLink, kind = "category") {
+	const isSet = kind === "folderSet";
+	const defName = isSet ? "Thư mục Set mới" : "Thư mục mới";
+	const defTex = isSet ? "minecraft:ender_chest" : "minecraft:chest";
+	_guardForm(new ModalFormData()
 		.title({ translate: "shopkeeper.folder.create.title" })
-		.textField({ translate: "shopkeeper.folder.create.name.label" }, "", { defaultValue: "Thư mục mới" })
+		.textField({ translate: "shopkeeper.folder.create.name.label" }, "", { defaultValue: defName })
 		.textField({ translate: "shopkeeper.folder.create.subname.label" }, "", { defaultValue: "" })
-		.textField({ translate: "shopkeeper.folder.create.texture.label" }, "", { defaultValue: "minecraft:chest" })
+		.textField({ translate: "shopkeeper.folder.create.texture.label" }, "", { defaultValue: defTex })
 		.toggle({ translate: "shopkeeper.folder.create.glint.label" }, { defaultValue: false })
 		.show(player)
 		.then(res => {
 			if (res.canceled) return folderUi(player, rootName, parentLink);
-			const displayName = res.formValues[0] || "Thư mục mới";
+			const displayName = res.formValues[0] || defName;
 			const subName = res.formValues[1] || "";
-			const texture = res.formValues[2] || "minecraft:chest";
+			const texture = res.formValues[2] || defTex;
 			const glint = !!res.formValues[3];
 			const root = loadTradeRoot(rootName);
 			if (!root) return;
 			const parent = getNode(root, parentLink);
 			if (!parent) return;
 			if (!parent.children) parent.children = [];
-			let maxId = 0;
-			for (const child of parent.children) {
-				if (!child.namespace) continue;
-				const match = child.namespace.match(/^cat_(\d+)$/);
-				if (!match) continue;
-				const id = Number(match[1]);
-				if (id > maxId) maxId = id;
-			}
-			const namespace = "cat_" + (maxId + 1);
+			const namespace = nextChildNamespace(parent.children, isSet ? "fset" : "cat");
 			parent.children.push({
 				namespace,
-				type: "category",
+				type: isSet ? "folderSet" : "category",
 				display_name: displayName,
 				sub_name: subName,
 				texture,
@@ -650,20 +2007,39 @@ function createCategory(player, rootName, parentLink) {
 				: namespace;
 			saveTradeRoot(rootName, root);
 			sendTitle(player, "shopkeeper.folder.created");
-			mc.system.run(() => folderUi(player, rootName, newLink));
-		});
+			if (isSet) {
+				// Thư mục Set mới: mở ngay UI set 45 slot để bắt đầu đặt item
+				mc.system.run(() => folderSetUi(player, rootName, newLink, 0));
+			} else {
+				mc.system.run(() => folderUi(player, rootName, newLink));
+			}
+		}), "createCategory");
 }
 
-function getFreeOffset(root) {
+function getFreeOffset(root, storageName) {
 	if (!root || !root.children) return 0;
-	const used = new Set();
+	// Mỗi trade chiếm 10 slot liên tiếp [offset, offset+9]. Chỉ lưu điểm bắt
+	// đầu rồi nhảy stride 10 là chưa đủ: một node có offset lệch (vd 5, do
+	// migrate/import/data cũ) sẽ chiếm [5,14] nhưng không nằm trong các điểm
+	// 0/10/20... bị kiểm tra -> block mới ở 0 ghi đè nguyên liệu của node đó.
+	// Lưu cả đoạn [start,end) rồi tìm khoảng trống đầu tiên đủ 10 slot.
+	const BLOCK = 10;
+	const used = [];
 	function scan(node) {
-		if (node.storageOffset !== undefined) used.add(node.storageOffset);
+		if (node.storageOffset !== undefined &&
+			(storageName === undefined || !node.storage || node.storage === storageName)) {
+			const start = Number(node.storageOffset);
+			if (Number.isFinite(start) && start >= 0) used.push([start, start + BLOCK]);
+		}
 		if (node.children) node.children.forEach(scan);
 	}
 	scan(root);
+	used.sort((a, b) => a[0] - b[0]);
 	let offset = 0;
-	while (used.has(offset)) offset += 10;
+	for (const [start, end] of used) {
+		if (offset + BLOCK <= start) break;
+		if (offset < end) offset = Math.ceil(end / BLOCK) * BLOCK;
+	}
 	return offset;
 }
 
@@ -687,12 +2063,20 @@ function createNewTradeItem(player, name, link) {
 		}
 		const currentRoot = loadTradeRoot(name) || root;
 		const currentNode = getNode(currentRoot, link) || node;
-		const offset = getFreeOffset(currentRoot);
+		const offset = getFreeOffset(currentRoot, name);
+		// Guard: offset vượt khỏi 10 box x 255 slot sẽ rơi vào box 11+ mà
+		// Storage.getAll KHÔNG bao giờ đọc → item bị "mất trắng".
+		if (offset + 9 > STORAGE_MAX_SLOT) {
+			sendTitle(player, "shopkeeper.storage.full");
+			return;
+		}
 
 		currentNode.children = currentNode.children || [];
 		currentNode.children.push({
 			type: "item",
 			namespace,
+			tradeId: newTradeId(),
+			offerPolicyId: "default",
 			display_name: getItemDisplayName(item),
 			storage: name,
 			storageOffset: offset
@@ -735,7 +2119,8 @@ function deleteNodeUI(player, rootName, parentLink) {
 		const col = (i % 7) + 1;
 		const slot = row * 9 + col;
 		const child = children[i];
-		if (child.type === "category") {
+		if (child.type === "category" || child.type === "folderSet") {
+			const defTex = child.type === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest";
 			let loreArr = [];
 			if (typeof child.sub_name === "string" && child.sub_name.length > 0) {
 				loreArr = child.sub_name
@@ -753,7 +2138,7 @@ function deleteNodeUI(player, rootName, parentLink) {
 				slot,
 				child.display_name ?? child.namespace,
 				loreObj,
-				child.texture ?? "minecraft:chest",
+				child.texture ?? defTex,
 				1,
 				0,
 				child.glint ?? false
@@ -793,7 +2178,7 @@ function deleteNodeUI(player, rootName, parentLink) {
 	}
 	form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
 	mc.system.run(() => {
-		form.show(player).then(res => {
+		_guardForm(form.show(player).then(res => {
 			if (!isPlayerValid(player)) return;
 			if (res.canceled) {
 				mc.system.run(() => folderUi(player, rootName, parentLink));
@@ -804,20 +2189,38 @@ function deleteNodeUI(player, rootName, parentLink) {
 				mc.system.run(() => folderUi(player, rootName, parentLink));
 				return;
 			}
-			const row = Math.floor(slot / 9);
-			const col = slot % 9;
-			if (row === 0 || row === 5 || col === 0 || col === 8) return;
-			const index = (row - 1) * 7 + (col - 1);
-			if (index < 0 || index >= children.length) return;
-			const removed = children.splice(index, 1)[0];
+		const row = Math.floor(slot / 9);
+		const col = slot % 9;
+		if (row === 0 || row === 5 || col === 0 || col === 8) return;
+		const index = (row - 1) * 7 + (col - 1);
+		if (index < 0 || index >= children.length) return;
+		const child = children[index];
+		if (!child) return;
+		// Trước đây: splice thẳng → item trong subtree bị MẤT SÓT storage vĩnh viễn.
+		// Giờ: subtree có item → hỏi "Xóa luôn | Lấy về túi" (Q4) rồi mới splice.
+		const refs = collectSubtreeStorageRefs(child);
+		const doSplice = () => {
+			children.splice(index, 1);
 			saveTradeRoot(rootName, root);
-			sendTitle(player, "shopkeeper.deleted", [nameToPlain(removed.display_name ?? removed.namespace)]);
+			sendTitle(player, "shopkeeper.deleted", [nameToPlain(child.display_name ?? child.namespace)]);
 			if (parent.children && parent.children.length > 0) {
 				mc.system.run(() => deleteNodeUI(player, rootName, parentLink));
 			} else {
 				mc.system.run(() => folderUi(player, rootName, parentLink));
 			}
-		});
+		};
+		if (refs.length > 0) {
+			deleteChoiceForm(player, {
+				refs,
+				bodyKey: "shopkeeper.folderset.delete.choice.node.body",
+				bodyParams: [child.display_name ?? child.namespace, String(refs.length)],
+				onConfirmed: doSplice,
+				onCancel: () => mc.system.run(() => deleteNodeUI(player, rootName, parentLink))
+			});
+			return;
+		}
+		doSplice();
+		}), "deleteNodeUI");
 	});  // close the system.run wrapper for form.show
 }
 
@@ -847,8 +2250,7 @@ function applyFolderPattern(form) {
 
 const TRADE_SUCCESS_RATE = 100;
 
-function getStatusRaw(item, missing) {
-	const required = item?.amount ?? 1;
+function getStatusRaw(item, missing, required = item?.amount ?? 1) {
 	const nameObj = getItemDisplayName(item);
 	const ok = (missing === 0);
 	const out = { rawtext: [] };
@@ -876,6 +2278,7 @@ function _wrapDisplay(data) {
 		maxDamage: data.maxDamage ?? (data.damage ? 999 : 0),
 		enchantments: data.enchantments || [],
 		lore: data.lore || [],
+		contents: data.contents || [],
 		getLore: function () { return this.lore; },
 		setLore: function (arr) { this.lore = arr; },
 		getComponent: function (id) {
@@ -885,20 +2288,241 @@ function _wrapDisplay(data) {
 			if (id === "minecraft:durability") {
 				return this.maxDamage > 0 ? { damage: this.damage || 0, maxDurability: this.maxDamage } : null;
 			}
-			if (id === "minecraft:bundle") {
-				return null; // bundle không trong display data
+			// Bundle (and any container-like item) stored as plain display data:
+			// replay the persisted contents so getDisplayLore() can list them in the
+			// folder view instead of falling through to "shopkeeper.bundle.empty".
+			if (id === "minecraft:inventory") {
+				const contents = this.contents || [];
+				return {
+					container: {
+						size: contents.length,
+						getItem: (i) => {
+							const c = contents[i];
+							return c ? _wrapDisplay(c) : undefined;
+						}
+					}
+				};
 			}
 			return null;
 		},
 	};
 }
 
-function folderUi(player, name, link) {
+/**
+ * Đếm số mục con hiển thị được của 1 node cha (bỏ node deco/lore-only và
+ * con chưa có slot trong Thư mục Set). Dùng cho Shop Manager.
+ */
+function countDisplayChildren(children) {
+	let n = 0;
+	for (const c of children || []) {
+		if (!c) continue;
+		if (c.type === "deco") continue;
+		if (c.type === "item" || c.type === "category" || c.type === "folderSet") n++;
+	}
+	return n;
+}
+
+/**
+ * Đưa một tập storage ref {storage, offset} về túi người chơi.
+ * Mỗi ref tương ứng 10 slot (0 = sell, 1..9 = nguyên liệu).
+ * Dùng khi admin chọn "Lấy về túi" lúc xóa (Q4).
+ */
+function returnRefsToPlayer(player, refs) {
+	if (!refs || refs.length === 0) return;
+	let inv = null;
+	try { inv = player.getComponent("minecraft:inventory")?.container; } catch (_) { }
+	if (!inv) return;
+	const byStorage = new Map();
+	for (const r of refs) {
+		if (!r || typeof r.storage !== "string") continue;
+		if (!byStorage.has(r.storage)) byStorage.set(r.storage, []);
+		byStorage.get(r.storage).push(r.offset);
+	}
+	for (const [storageName, offsets] of byStorage) {
+		let all = [];
+		try { all = Storage.getAll(player, storageName) || []; } catch (_) { all = []; }
+		for (const offset of offsets) {
+			for (let s = 0; s < 10; s++) {
+				const item = all[offset + s];
+				if (!item) continue;
+				try {
+					const result = addItemCountSafe(inv, item, item.amount ?? 1);
+					const spawned = spawnLeftovers(player, result.leftovers);
+					const missing = result.failed + result.uncertain + result.leftovers.reduce((n, stack) => n + stack.amount, 0) - spawned;
+					if (missing) reportUndeliveredReward(player, "returnRefsToPlayer", missing);
+				} catch (e) {
+					log.err("flow", e, { action: "returnRefsToPlayer", storageName, offset });
+				}
+			}
+		}
+	}
+}
+
+/** Xóa sạch storage của một tập ref (10 slot mỗi ref). */
+function clearStorageRefs(player, refs) {
+	if (!refs || refs.length === 0) return;
+	for (const r of refs) {
+		if (!r || typeof r.storage !== "string") continue;
+		for (let s = 0; s < 10; s++) {
+			try { Storage.set(player, r.storage, r.offset + s, undefined); } catch (_) { }
+		}
+	}
+}
+
+/**
+ * ActionForm dùng chung cho luồng xóa: [Xóa luôn | Lấy về túi | Hủy] (Q4).
+ * Chỉ hiện nút "Lấy về túi" khi subtree thực sự có item.
+ */
+function deleteChoiceForm(player, opts) {
+	const refs = opts.refs || [];
+	const hasItems = refs.length > 0;
+	const bodyParams = (opts.bodyParams || []).map(value => {
+		if (value && typeof value === "object" && (value.rawtext || value.text || value.translate)) return value;
+		return { text: String(value ?? "") };
+	});
+	const form = new ActionFormData()
+		.title({ translate: "shopkeeper.folderset.delete.choice.title" })
+		.body({ rawtext: [{ translate: opts.bodyKey, with: { rawtext: bodyParams } }] });
+	form.button({ translate: "shopkeeper.folderset.delete.hard" }, "textures/ui/trash");
+	if (hasItems) {
+		form.button({ translate: "shopkeeper.folderset.delete.return" }, "textures/ui/icon_recipe_item");
+	}
+	form.button({ translate: "shopkeeper.back" }, "textures/ui/arrow_left");
+
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (!isPlayerValid(player)) return;
+			if (res.canceled || res.selection === undefined) {
+				if (opts.onCancel) opts.onCancel();
+				return;
+			}
+			if (res.selection === 0) {
+				if (opts.onConfirmed) opts.onConfirmed();
+				return;
+			}
+			if (hasItems && res.selection === 1) {
+				if (opts.onReturn) opts.onReturn();
+				else if (opts.onConfirmed) opts.onConfirmed();
+				return;
+			}
+			if (opts.onCancel) opts.onCancel();
+		}), "deleteChoiceForm");
+	});
+}
+
+/**
+ * Bước chọn loại khi bấm nút "Thư mục" ở UI folder: Thư mục hay Thư mục Set.
+ */
+function chooseFolderKindUi(player, rootName, link) {
+	const form = new ActionFormData()
+		.title({ translate: "shopkeeper.folderset.choosekind.title" })
+		.body({ translate: "shopkeeper.folderset.choosekind.body" });
+	form.button({ translate: "shopkeeper.folderset.opt.folder" }, "textures/ui/icon_recipe_equipment");
+	form.button({ translate: "shopkeeper.folderset.opt.folderSet" }, "textures/ui/icon_recipe_nature");
+	form.button({ translate: "shopkeeper.back" }, "textures/ui/arrow_left");
+
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (!isPlayerValid(player)) return;
+			if (res.canceled || res.selection === undefined) {
+				folderUi(player, rootName, link);
+				return;
+			}
+			if (res.selection === 0) createCategory(player, rootName, link, "category");
+			else if (res.selection === 1) createCategory(player, rootName, link, "folderSet");
+			else folderUi(player, rootName, link);
+		}), "chooseFolderKindUi");
+	});
+}
+
+/**
+ * Cầu nối cho module folderSetUi (tránh circular import).
+ * Module này cần một số hàm/logic của main.js — inject qua context.
+ */
+setFolderSetContext({
+	loadTradeRoot,
+	saveTradeRoot,
+	getNode,
+	getParentLink,
+	folderUi,
+	enhancedTradeUi,
+	selectItemFromInventory,
+	getFreeOffset,
+	getItemDisplayName,
+	getDisplayLore,
+	getDisplayDurability,
+	hasGlint,
+	getStatusRaw,
+	isTradeOpen,
+	stockDisplay,
+	effectiveReduction,
+	discountedAmount,
+	wrapDisplay: _wrapDisplay,
+	itemKey: (it) => {
+		if (!it) return null;
+		try { return JSON.stringify(normalizeItem(it)); } catch (_) { return null; }
+	},
+	returnRefsToPlayer,
+	clearStorageRefs,
+	deleteChoiceForm,
+	getDailySpecialNamespace,
+	openDailyOrderBoard,
+	getDecoLayout: (id) => policyStore.get("deco", id),
+	decoLayoutPageUi: (player, currentId, onSelect, onUnassign, onBack) => decoLayoutPageUi(
+		player, policyStore, currentId, onSelect, onUnassign, onBack
+	)
+});
+
+function folderPageWindow(children, requestedPage, pageSize = 28) {
+	const items = Array.isArray(children) ? children : [];
+	const size = Math.max(1, Math.floor(pageSize));
+	const maxPage = Math.max(0, Math.ceil(items.length / size) - 1);
+	const page = Math.min(maxPage, Math.max(0, Number.isInteger(requestedPage) ? requestedPage : 0));
+	const start = page * size;
+	return { page, maxPage, start, items: items.slice(start, start + size) };
+}
+
+const folderUiPages = new WeakMap();
+const folderTradeBacks = new WeakMap();
+
+function resolveFolderUiPage(player, rootName, link, requestedPage, parentPage) {
+	const previous = folderUiPages.get(player)?.get(`${rootName}\0${link}`);
+	return {
+		page: Number.isInteger(requestedPage) ? requestedPage : (previous?.page ?? 0),
+		parentPage: Number.isInteger(parentPage) ? parentPage : (previous?.parentPage ?? 0)
+	};
+}
+
+function rememberFolderUiPage(player, rootName, link, page, parentPage) {
+	let pages = folderUiPages.get(player);
+	if (!pages) { pages = new Map(); folderUiPages.set(player, pages); }
+	pages.set(`${rootName}\0${link}`, { page, parentPage });
+}
+
+function takeFolderTradeBack(player, rootName, tradeNode, link) {
+	const route = folderTradeBacks.get(player);
+	if (!route || route.rootName !== rootName || route.namespace !== tradeNode.namespace || route.link !== link) return false;
+	folderTradeBacks.delete(player);
+	route.back();
+	return true;
+}
+
+
+function folderUi(player, name, link, requestedPage, parentPage) {
 	link = typeof link === "string" ? link : "";
+	folderTradeBacks.delete(player);
+	log.open("folderUi", { player: player.name, name, link });
 	const root = loadTradeRoot(name);
-	if (!root) return;
+	if (!root) {
+		log.w("ui", "folderUi: no trade root", { name });
+		return;
+	}
 	const node = getNode(root, link);
-	if (!node) return;
+	if (!node) {
+		log.w("ui", "folderUi: node not found", { name, link });
+		return;
+	}
+	log.d("ui", "folderUi node", { type: node.type, children: (node.children || []).length });
 
 	if (node.type === "item") {
 		const backLink = getParentLink(link);
@@ -928,6 +2552,12 @@ function folderUi(player, name, link) {
 	const form = new ChestFormData("54").title(shopTitle);
 	applyFolderPattern(form);
 	const children = node.children || [];
+	const requested = resolveFolderUiPage(player, name, link, requestedPage, parentPage);
+	const pageWindow = folderPageWindow(children, requested.page);
+	const page = pageWindow.page;
+	parentPage = requested.parentPage;
+	rememberFolderUiPage(player, name, link, page, parentPage);
+	const dailyNamespace = getDailySpecialNamespace(name, root);
 	// Cache Storage.getAll per storageName — tránh đọc entity 28 lần khi render 1 page
 	const _storageCache = new Map();
 	const _getStorage = (sn) => {
@@ -940,7 +2570,8 @@ function folderUi(player, name, link) {
 		const cached = _wrapCache.get(key);
 		if (cached !== undefined) return cached;
 		const all = _getStorage(sn);
-		const result = all[String(offset)] ? _wrapDisplay(all[String(offset)]) : null;
+		const data = all[String(offset)];
+		const result = data ? _wrapDisplay(data) : null;
 		_wrapCache.set(key, result);
 		return result;
 	};
@@ -959,12 +2590,13 @@ function folderUi(player, name, link) {
 		const key = _getKey(invItem);
 		_invMap.set(key, (_invMap.get(key) || 0) + (invItem.amount ?? 0));
 	}
-	for (let i = 0; i < children.length && i < 28; i++) {
+	for (let i = 0; i < pageWindow.items.length; i++) {
 		const row = Math.floor(i / 7) + 1;
 		const col = (i % 7) + 1;
 		const slot = row * 9 + col;
-		const child = children[i];
-		if (child.type === "category") {
+		const child = pageWindow.items[i];
+		if (child.type === "category" || child.type === "folderSet") {
+			const defTex = child.type === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest";
 			let loreArr = [];
 			if (typeof child.sub_name === "string" && child.sub_name.length > 0) {
 				loreArr = child.sub_name
@@ -986,7 +2618,7 @@ function folderUi(player, name, link) {
 					slot,
 					child.display_name ?? child.namespace,
 					loreObj,
-					child.texture ?? "minecraft:chest",
+					child.texture ?? defTex,
 					1,
 					0,
 					child.glint ?? false
@@ -1001,7 +2633,7 @@ function folderUi(player, name, link) {
 					slot,
 					child.display_name ?? child.namespace,
 					loreObj,
-					child.texture ?? "minecraft:chest",
+					child.texture ?? defTex,
 					1,
 					0,
 					child.glint ?? false
@@ -1010,6 +2642,7 @@ function folderUi(player, name, link) {
 			continue;
 		}
 		if (child.type === "item") {
+			if (!player.hasTag("admin") && !isTradeOpen(root, child, player)) continue;
 			const storageName = child.storage ?? name;
 			const offset = child.storageOffset || 0;
 			const sellItem = _getWrapped(storageName, offset + 0);
@@ -1019,7 +2652,7 @@ function folderUi(player, name, link) {
 					form.button(
 						slot,
 						{ translate: "shopkeeper.sellitem.missing" },
-						{ rawtext: [{ translate: "shopkeeper.item.notfound" }, { text: "\n§c[Admin] Click to choose sell item" }] },
+						{ rawtext: [{ translate: "shopkeeper.item.notfound" }, { text: "\n" }, { translate: "shopkeeper.admin.choose.sellitem" }] },
 						"minecraft:barrier",
 						1
 					);
@@ -1032,17 +2665,21 @@ function folderUi(player, name, link) {
 				ingredients.push(_getWrapped(storageName, offset + j));
 			}
 			const sellLoreObj = getDisplayLore(sellItem, storageName, offset + 0);
+			sellLoreObj.rawtext.push({ text: "\n" }, ...stockDisplay(name, root, child).rawtext);
+			const childPath = link ? `${link}/${child.namespace}` : child.namespace;
+			if (childPath === dailyNamespace) sellLoreObj.rawtext.push({ text: "\n" }, { translate: "shopkeeper.daily.special.label" });
+			const reduction = effectiveReduction(player, name, root, child, childPath, dailyNamespace);
 			// Dung _invMap da scan san (1 lan cho toan page thay vi 28 lan)
 			const _localAvail = new Map(_invMap);
 			for (let k = 0; k < 9; k++) {
 				const mat = ingredients[k];
 				if (!mat) continue;
 				const key = _getKey(mat);
-				const required = mat.amount ?? 1;
+				const required = discountedAmount(mat.amount ?? 1, reduction);
 				const available = _localAvail.get(key) || 0;
 				const missing = Math.max(0, required - available);
 				_localAvail.set(key, Math.max(0, available - required));
-				const status = getStatusRaw(mat, missing);
+				const status = getStatusRaw({ ...mat, amount: required }, missing);
 				sellLoreObj.rawtext.push(...status.rawtext);
 			}
 			if (player.hasTag("admin")) {
@@ -1070,27 +2707,36 @@ function folderUi(player, name, link) {
 			1
 		);
 	}
+if (page > 0) form.button(45, { translate: "shopkeeper.page.previous" }, { rawtext: [{ translate: "shopkeeper.ui.page", with: [String(page + 1), String(pageWindow.maxPage + 1)] }] }, "textures/ui/arrow_left", 1);
+	if (page < pageWindow.maxPage) form.button(53, { translate: "shopkeeper.page.next" }, { rawtext: [{ translate: "shopkeeper.ui.page", with: [String(page + 1), String(pageWindow.maxPage + 1)] }] }, "textures/ui/arrow_right", 1);
 	if (player.hasTag("admin")) {
 		form.button(48, { translate: "shopkeeper.create.folder" }, { rawtext: [{ translate: "shopkeeper.create.folder.hint" }] }, "textures/ui/color_plus", 1);
 		form.button(49, { translate: "shopkeeper.create.item" }, { rawtext: [{ translate: "shopkeeper.create.item.hint" }] }, "minecraft:chest", 1, 0, true);
 		form.button(50, { translate: "shopkeeper.delete" }, { rawtext: [{ translate: "shopkeeper.delete.hint" }] }, "textures/ui/trash", 1);
 		form.button(51, { translate: "shopkeeper.properties" }, { rawtext: [{ translate: "shopkeeper.properties.hint" }] }, "textures/ui/book_edit_default", 1);
 	}
+	form.button(52, { translate: "shopkeeper.daily.order.button" }, { rawtext: [{ translate: "shopkeeper.daily.order.title" }] }, "minecraft:chest", 1, 0, true);
+	form.button(46, { translate: "shopkeeper.mailbox.open" }, undefined, "minecraft:ender_chest", 1);
 	mc.system.run(() => {
-		form.show(player).then(res => {
+		_guardForm(form.show(player).then(res => {
 			if (!isPlayerValid(player)) return;
 			if (res.canceled) return;
 			const slot = res.selection;
+			if (slot === 52) { openDailyOrderBoard(player, name); return; }
+			if (slot === 46) { openMailboxUi(player, { back: () => folderUi(player, name, link, page, parentPage) }); return; }
+			if (slot === 45 && page > 0) { folderUi(player, name, link, page - 1, parentPage); return; }
+			if (slot === 53 && page < pageWindow.maxPage) { folderUi(player, name, link, page + 1, parentPage); return; }
 			if (slot === 47 && link.length > 0) {
 				const parts = link.split("/");
 				parts.pop();
 				const parentLink = parts.join("/");
-				folderUi(player, name, parentLink);
+				folderUi(player, name, parentLink, parentPage);
 				return;
 			}
 			if (player.hasTag("admin")) {
 				if (slot === 48) {
-					createCategory(player, name, link);
+					// Bước chọn loại: Thư mục hay Thư mục Set (ActionForm)
+					chooseFolderKindUi(player, name, link);
 					return;
 				}
 				if (slot === 49) {
@@ -1109,45 +2755,64 @@ function folderUi(player, name, link) {
 			const row = Math.floor(slot / 9);
 			const col = slot % 9;
 			if (row < 1 || row > 4 || col < 1 || col > 7) return;
-			const index = (row - 1) * 7 + (col - 1);
+			const index = pageWindow.start + (row - 1) * 7 + (col - 1);
 			const child = children[index];
 			if (!child) return;
 			if (child.type === "category") {
 				const nextLink = link.length > 0 ? link + "/" + child.namespace : child.namespace;
-				folderUi(player, name, nextLink);
+				folderUi(player, name, nextLink, 0, page);
+				return;
+			}
+			if (child.type === "folderSet") {
+				const nextLink = link.length > 0 ? link + "/" + child.namespace : child.namespace;
+				folderSetUi(player, name, nextLink, 0);
 				return;
 			}
 			if (child.type === "item") {
+				folderTradeBacks.set(player, {
+					rootName: name,
+					link,
+					namespace: child.namespace,
+					back: () => folderUi(player, name, link, page, parentPage)
+				});
 				enhancedTradeUi(player, name, child, link);
 				return;
 			}
-		});
+		}), "folderUi");
 	});  // close mc.system.run for the form.show
 }
 
-function removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, storageName) {
-	if (!player.hasTag("admin")) return;
-
+const activeAdminReturns = new Set();
+async function removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, storageName) {
+	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
 	const offset = tradeNode.storageOffset || 0;
-	const playerInv = player.getComponent("minecraft:inventory").container;
-
-	// Give the sell item back to admin's inventory
-	const sellLeftover = playerInv.addItem(sellItem.clone());
-	if (sellLeftover) {
-		player.dimension.spawnItem(sellLeftover, player.location);
-	}
-
-	// Also return any ingredients (so deleting the shop entry returns all associated items)
-	const allStored = Storage.getAll(player, storageName);
-	for (let j = 1; j <= 9; j++) {
-		const ing = allStored[offset + j];
-		if (ing) {
-			const ingLeftover = playerInv.addItem(ing.clone());
-			if (ingLeftover) {
-				player.dimension.spawnItem(ingLeftover, player.location);
-			}
+	const key = `${storageName}:${offset}`;
+	if (activeAdminReturns.has(key)) return;
+	activeAdminReturns.add(key);
+	const receipts = [];
+	let clearing = -1;
+	try {
+		const current = activeTrade(rootName, tradeNode, link);
+		if (!current) return;
+		if ((current.node.storage ?? rootName) !== storageName || (current.node.storageOffset || 0) !== offset) throw new Error("Shop source changed");
+		const display = Storage.getDisplayData(storageName) || {};
+		// Never return a stale UI snapshot or a reconstructed JSON item.
+		for (let s = 0; s < 10; s++) {
+			const item = Storage.getLive(player, storageName, offset + s);
+			if (!item && (s === 0 || display[offset + s])) throw new Error("Shop source unavailable");
+			if (!item) continue;
+			const saved = Mailbox.reserve(player, item, `admin-return:${storageName}:${offset + s}`);
+			if (!saved.ok) throw new Error(`Cannot reserve admin return: ${saved.error}`);
+			receipts.push({ id: saved.id, slot: offset + s, cleared: false });
 		}
-	}
+		for (let i = 0; i < receipts.length; i++) {
+			clearing = i;
+			const entry = receipts[i];
+			const cleared = await new Promise(resolve => Storage.set(player, storageName, entry.slot, undefined, resolve));
+			if (!cleared) throw new Error("Cannot clear shop source; receipt held for inspection");
+			entry.cleared = true;
+			clearing = -1;
+		}
 
 	// Remove this trade item from the shop tree
 	const root = loadTradeRoot(rootName);
@@ -1157,33 +2822,66 @@ function removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, stor
 			const idx = parent.children.findIndex(c => c && c.namespace === tradeNode.namespace);
 			if (idx !== -1) {
 				parent.children.splice(idx, 1);
-				saveTradeRoot(rootName, root);
+				if (!saveTradeRoot(rootName, root)) throw new Error("Cannot save deleted trade");
 			}
 		}
 	}
 
-	// Clear the storage entity/container for this shop item (clean up data)
-	for (let s = 0; s < 10; s++) {
-		Storage.set(player, storageName, offset + s, undefined);
+	} catch (error) {
+		log.err("flow", error, { action: "removeSellItemAsAdmin", storageName, offset });
+		if (isPlayerValid(player)) sendTitle(player, "shopkeeper.mailbox.write_error");
+		return;
+	} finally {
+		for (let i = 0; i < receipts.length; i++) {
+			const entry = receipts[i];
+			try {
+				if (entry.cleared) {
+					if (!Mailbox.activate(player, entry.id)) throw new Error("Return activation failed");
+					const claimed = Mailbox.claim(player, entry.id);
+					if (!claimed.ok && claimed.error === "full") {
+						const dropped = Mailbox.dropAdminReward(player, entry.id);
+						if (!dropped.ok) throw new Error(`Return drop failed: ${dropped.error}`);
+					} else if (!claimed.ok) throw new Error(`Return claim failed: ${claimed.error}`);
+				} else if (i !== clearing && !Mailbox.cancel(player, entry.id)) throw new Error("Return cancellation failed");
+			} catch (error) {
+				log.err("flow", error, { action: "removeSellItemAsAdmin.receipt", id: entry.id });
+				if (isPlayerValid(player)) sendTitle(player, "shopkeeper.mailbox.write_error");
+			}
+		}
+		// An ambiguous clear must not be retried automatically in this session.
+		if (clearing === -1) activeAdminReturns.delete(key);
 	}
+	if (!isPlayerValid(player)) return;
 
-	sendTitle(player, "shopkeeper.deleted", [
-		(typeof sellItem.nameTag === "string" && sellItem.nameTag) ? sellItem.nameTag : (sellItem.typeId || "item")
-	]);
+	// Trước đây: sendTitle(..., [sellItem.nameTag || sellItem.typeId]) → khi item
+	// không có nameTag thì in ra typeId THÔ ("item.red_bundle") vì `with` chỉ nhận
+	// string, không nhận {translate: ...}. Dùng sendItemTitle() để client tự
+	// resolve tên item theo ngôn ngữ người chơi.
+	sendItemTitle(player, "shopkeeper.deleted", sellItem);
 
 	// For item-type (Vật phẩm) shops, after deleting the item, do not open folder UI to keep types separated.
 	// For folder shops, open list as usual.
+	// Shop "Thư mục Set": node cha có thể là chính gốc hoặc 1 folder set lồng nhau
+	// ở bất kỳ độ sâu nào → dùng fsetOpenParent() để về đúng UI + đúng trang.
 	const rootAfterDel = loadTradeRoot(rootName);
 	const stillItemShop = isItemShopRoot(rootAfterDel);
 	if (!stillItemShop) {
-		folderUi(player, rootName, link);
+		if (link === "" && rootAfterDel && rootAfterDel.shop_type === "folderSet") {
+			// Vật phẩm nằm trực tiếp trong gốc folder set → về đúng trang chứa nó
+			const absSlot = (typeof tradeNode.slot === "number") ? tradeNode.slot : 0;
+			folderSetUi(player, rootName, "", fsetSlotToPage(absSlot));
+		} else {
+			fsetOpenParent(player, rootName, link);
+		}
 	}
 }
 
 function enhancedTradeUi(player, rootName, tradeNode, link) {
 	const storageName = tradeNode.storage ?? rootName;
 	const offset = tradeNode.storageOffset || 0;
+	log.open("enhancedTradeUi", { player: player.name, rootName, storageName, offset, link });
 	const allItems = Storage.getAll(player, storageName);
+	log.ram("enhancedTradeUi getAll", { storageName, slots: allItems ? allItems.length : 0 });
 	if (!allItems || !allItems[offset + 0]) {
 		if (player.hasTag("admin")) {
 			// For admin on item shop with no sell item set yet, show selection instead of error
@@ -1199,13 +2897,19 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 				}
 				Storage.set(player, storageName, offset + 0, item.clone());
 				// update display name on the node
+				// LƯU Ý: node có thể nằm SÂU trong cây (Thư mục Set lồng trong
+				// folder → link != ""). Tìm thẳng trong r.children chỉ đúng khi
+				// node nằm ở gốc; phải đi qua link mới thấy node thật.
 				const r = loadTradeRoot(rootName);
 				if (r) {
-					const ch = (r.children || []).find(c => c.namespace === tradeNode.namespace);
+					const holder = getNode(r, link);
+					const ch = holder && holder.children
+						? holder.children.find(c => c && c.namespace === tradeNode.namespace)
+						: null;
 					if (ch) {
 						ch.display_name = getItemDisplayName(item);
-						saveTradeRoot(rootName, r);
 					}
+					saveTradeRoot(rootName, r);
 				}
 				tradeNode.display_name = getItemDisplayName(item);
 				// Delay to ensure Storage.set (which may have queued spawn/write) completes before re-entering enhancedTradeUi (which does getAll check).
@@ -1220,15 +2924,51 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 		}
 	}
 	const sellItem = allItems[offset + 0];
-	const ingredients = [];
-	for (let i = 1; i <= 9; i++) {
-		ingredients.push(allItems[offset + i] ?? null);
+	const trade = activeTrade(rootName, tradeNode, link);
+	if (!trade) return;
+	if (!player.hasTag("admin") && !checkTradeAccess(player, trade)) {
+		mc.system.run(() => _guardForm(new ActionFormData()
+			.title({ translate: "shopkeeper.mailbox.open" })
+			.body({ translate: "shopkeeper.policy.blocked" })
+			.button({ translate: "shopkeeper.mailbox.open" })
+			.button({ translate: "shopkeeper.back" })
+			.show(player).then(response => {
+				if (!response.canceled && response.selection === 0) openMailboxUi(player, { back: () => enhancedTradeUi(player, rootName, tradeNode, link) });
+			}), "mailbox.blockedTrade"));
+		return;
 	}
+	const progress = playerShopProgress(player, rootName);
+	const shopPolicy = effectiveShopPolicy(trade.root);
+	const { level } = shopLevel(progress.purchases, shopPolicy);
+	const tradePath = link ? `${link}/${trade.node.namespace}` : trade.node.namespace;
+	const isDailySpecial = shopPolicy.dailySpecialEnabled && getDailySpecialNamespace(rootName, trade.root) === tradePath;
+	const totalDiscount = effectiveReduction(player, rootName, trade.root, trade.node, tradePath);
+	/**
+	 * Ingredient: ưu tiên ItemStack THẬT từ live cache để khoá so khớp có đủ NBT.
+	 * Nếu live cache không có (entity chưa spawn / item invalid), rơi về plain
+	 * record từ DP — hành vi y như trước.
+	 */
+	const baseIngredients = [];
+	for (let i = 1; i <= 9; i++) {
+		let mat = null;
+		try {
+			if (typeof Storage.getLive === "function") {
+				mat = Storage.getLive(player, storageName, offset + i);
+			}
+		} catch (_) {}
+		if (!mat) mat = allItems[offset + i] ?? null;
+		baseIngredients.push(mat);
+	}
+	const ingredients = discountedIngredients(baseIngredients, totalDiscount);
 	const playerInv = player.getComponent("minecraft:inventory").container;
-	const rate = Number(tradeNode.successRate ?? TRADE_SUCCESS_RATE);
+	const rate = Number(trade.policy.successRate ?? TRADE_SUCCESS_RATE);
+	/**
+	 * Key so khớp ingredient. Ưu tiên NBT đầy đủ khi có ItemStack sống
+	 * (inventory luôn là item sống). Fallback plain khi chỉ có record từ DP.
+	 * Dùng itemKeyOf() để bảo đảm cùng một chuẩn giữa hai vế so sánh.
+	 */
 	function getItemKeyForCompare(it) {
-		const n = normalizeItem(it);
-		return JSON.stringify(n);
+		return itemKeyOf(it);
 	}
 	const inventoryAvailable = {};
 	for (let i = 0; i < (playerInv.size ?? 36); i++) {
@@ -1246,7 +2986,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 				const base = getDisplayLore(sellItem, storageName, offset + 0);
 				if (player.hasTag("admin")) {
 					const desc = base.rawtext ? { rawtext: [...base.rawtext] } : { rawtext: [] };
-					desc.rawtext.push({ text: "\n§c[Admin] Click để xóa item khỏi shop và trả về túi" });
+					desc.rawtext.push({ text: "\n" }, { translate: "shopkeeper.admin.remove.sellitem" });
 					return desc;
 				}
 				return base;
@@ -1272,6 +3012,23 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 		"q": { texture: "textures/items/chain", itemName: "", stackAmount: 1 },
 		"_": { texture: "textures/blocks/iron_bars", itemName: "", stackAmount: 1 }
 	};
+	const tradeInfo = [
+		{ text: "\n" },
+		{ translate: "shopkeeper.level.info", with: [String(shopLevel(trade.root.totalSales, shopPolicy).level), String(level), String(totalDiscount)] },
+		{ text: "\n" },
+		...stockDisplay(rootName, trade.root, trade.node).rawtext
+	];
+	if (isDailySpecial) tradeInfo.push({ text: "\n" }, { translate: "shopkeeper.daily.special.label" });
+	if (trade.policy.questTarget > 0) {
+		tradeInfo.push(
+			{ text: "\n" },
+			{ translate: "shopkeeper.quest.info", with: [String(questStatus(progress, trade.node, trade.policy).progress), String(questStatus(progress, trade.node, trade.policy).target)] }
+		);
+	}
+	if (trade.policy.season && trade.policy.season !== "all") {
+		tradeInfo.push({ text: "\n" }, { translate: `shopkeeper.season.${trade.policy.season}` });
+	}
+	patternItems.i.itemDesc.rawtext.push(...tradeInfo);
 	const craftSummary = [];
 	const slotLetters = ['a', 'b', 'c', 'd', 'f', 'g', 'h', 'j', 'k'];
 	for (let idx = 0; idx < 9; idx++) {
@@ -1279,7 +3036,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 		const letter = slotLetters[idx];
 		if (mat) {
 			const key = getItemKeyForCompare(mat);
-			const required = mat.amount ?? 1;
+			const required = ingredientAmount(mat);
 			const available = inventoryAvailable[key] || 0;
 			const missing = Math.max(0, required - available);
 
@@ -1299,13 +3056,13 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 			lore.rawtext.push({ text: "\n" }, { translate: ok ? "shopkeeper.craft.enough" : "shopkeeper.craft.notenough" });
 			// Full "Cần xN Name |: Đứ/Không đứ" lines go only to summary (shown on craft buttons)
 			// so that the "phần item đứ và thiếu" presentation is consistent with folder list view.
-			const status = getStatusRaw(mat, missing);
+			const status = getStatusRaw(mat, missing, required);
 			craftSummary.push(...status.rawtext);
 			patternItems[letter] = {
 				texture: mat.typeId,
 				itemName: getItemDisplayName(mat),
 				itemDesc: lore,
-				stackAmount: required,
+				stackAmount: Math.min(required, 64),
 				durability: getDisplayDurability(mat),
 				enchanted: enchantInfo.hasEnchants
 			};
@@ -1332,7 +3089,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 		'rrr___rrr',
 		'qqqqqqqqq',
 		'abcdfghjk',
-		'rr.pemrrr'
+		'rM.pemrro'
 	];
 	if (player.hasTag("admin")) {
 		patternItems["p"] = {
@@ -1360,7 +3117,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 			stackAmount: 1
 		};
 	} else {
-		formPattern[5] = 'rrrx1xrrr';
+		formPattern[5] = 'rMrx1xrro';
 		patternItems["1"] = {
 			texture: "textures/ui/arrow_left",
 			itemName: { translate: "shopkeeper.back" },
@@ -1368,6 +3125,18 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 			stackAmount: 1
 		};
 	}
+	patternItems.o = {
+		texture: "minecraft:chest",
+		itemName: { translate: "shopkeeper.daily.order.button" },
+		itemDesc: { rawtext: [{ translate: "shopkeeper.daily.order.title" }] },
+		stackAmount: 1,
+		enchanted: true
+	};
+	patternItems.M = {
+		texture: "minecraft:ender_chest",
+		itemName: { translate: "shopkeeper.mailbox.open" },
+		stackAmount: 1
+	};
 	if (craftSummary.length > 0) {
 		for (const btnKey of ["z", "y"]) {
 			if (!patternItems[btnKey]) continue;
@@ -1395,12 +3164,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 
 			if (cached && cached.items && cached.items[i]) {
 				const cItem = cached.items[i];
-				let itemName = cItem.typeId;
-				if (cItem.nameTag && cItem.nameTag.trim() !== "") {
-					itemName = cItem.nameTag;
-				} else if (cItem.localizationKey) {
-					itemName = { translate: cItem.localizationKey };
-				}
+				const itemName = getItemDisplayName(cItem);
 				
 				const itemRawtext = [];
 				if (cItem.enchantments && cItem.enchantments.length > 0) {
@@ -1434,6 +3198,18 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 					}
 				}
 
+					if (cItem.contents && cItem.contents.length > 0) {
+						if (itemRawtext.length > 0) itemRawtext.push({ text: "\n" });
+						for (let k = 0; k < cItem.contents.length; k++) {
+							const sub = cItem.contents[k];
+							const subLine = [];
+							subLine.push({ text: "§i" });
+							subLine.push(...getItemNameRawtext(sub));
+							if (sub.amount && sub.amount > 1) subLine.push({ text: ` x${sub.amount}` });
+							itemRawtext.push(...subLine);
+							if (k < cItem.contents.length - 1) itemRawtext.push({ text: ", " });
+						}
+					}
 				patternItems[char] = {
 					texture: cItem.typeId,
 					itemName: itemName,
@@ -1456,10 +3232,15 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 		}
 		formPattern.push(row1, row2, row3);
 	} else if (sellItem && sellItem.typeId.includes("bundle") && storageName !== undefined) {
-		const bundleComp = sellItem.getComponent("minecraft:bundle");
-		if (bundleComp) {
-			const bundleItems = bundleComp.items;
-			if (bundleItems && bundleItems.length > 0) {
+		const invComp = sellItem.getComponent("minecraft:inventory");
+		const bundleItems = [];
+		if (invComp && invComp.container) {
+			for (let j = 0; j < invComp.container.size; j++) {
+				const it = invComp.container.getItem(j);
+				if (it) bundleItems.push(it);
+			}
+		}
+		if (bundleItems.length > 0) {
 				formSize = "81";
 				const bundleChars = "lnostuvw23456789!@$%^&*()-=+";
 				let row1 = "", row2 = "", row3 = "";
@@ -1474,8 +3255,10 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 						let itemName = bItem.typeId;
 						if (bItem.nameTag && bItem.nameTag.trim() !== "") {
 							itemName = bItem.nameTag;
-						} else if (bItem.localizationKey) {
-							itemName = { translate: bItem.localizationKey };
+						} else {
+							// localizationKey có thể throw EngineError -> đọc qua helper an toàn.
+							const lk = plainLocalizationKey(bItem);
+							if (lk) itemName = { translate: lk };
 						}
 						const itemRawtext = [];
 						const enchComp = bItem.getComponent && bItem.getComponent("minecraft:enchantable");
@@ -1536,38 +3319,65 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 				formPattern.push(row1, row2, row3);
 			}
 		}
-	}
 
-	new ChestFormData(formSize)
+	_guardForm(new ChestFormData(formSize)
 		.title(getItemDisplayName(sellItem))
 		.pattern(formPattern, patternItems)
 		.show(player)
 		.then(res => {
 			if (res.canceled) return;
 			const sel = res.selection;
+			if (sel === 46) { openMailboxUi(player, { back: () => enhancedTradeUi(player, rootName, tradeNode, link) }); return; }
+			if (sel === 53) { openDailyOrderBoard(player, rootName); return; }
 
 			// Admin special: click the sell item preview (slot 13 in the pattern, row 1 col 4)
 			// to delete this trade item from the shop and return the item (and ingredients) to inventory
 			if (sel === 13 && player.hasTag("admin")) {
-				removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, storageName);
+				const refs = [];
+				const off = tradeNode.storageOffset || 0;
+				for (let k = 0; k < 10; k++) refs.push({ storage: storageName, offset: off + k });
+				deleteChoiceForm(player, {
+					refs,
+					bodyKey: "shopkeeper.folderset.delete.choice.item.body",
+					bodyParams: [getItemDisplayName(sellItem)],
+					// Đặt slot cũ để sau khi xóa quay về đúng trang của Thư mục Set
+					onConfirmed: () => {
+						const r0 = loadTradeRoot(rootName);
+						const p0 = r0 ? getNode(r0, link) : null;
+						const c0 = p0 && p0.children ? p0.children.find(c => c && c.namespace === tradeNode.namespace) : null;
+						tradeNode.oldSlot = c0 && typeof c0.slot === "number" ? c0.slot : undefined;
+						return removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, storageName);
+					},
+					onCancel: () => mc.system.run(() => enhancedTradeUi(player, rootName, tradeNode, link))
+				});
 				return;
 			}
 
 			if (sel === 10) {
-				craftOnce(player, storageName, sellItem, ingredients, playerInv, rootName, tradeNode, link);
+				craftOnce(player, storageName, sellItem, ingredients, playerInv, rootName, tradeNode, link, rate, JSON.stringify(trade.policy));
 				return;
 			}
 			if (sel === 16) {
-				craftMultiple(player, storageName, sellItem, ingredients, playerInv, rootName, tradeNode, link);
+				craftMultiple(player, storageName, sellItem, ingredients, playerInv, rootName, tradeNode, link, rate, JSON.stringify(trade.policy));
 				return;
 			}
 			if (sel === 47) {
+				if (takeFolderTradeBack(player, rootName, tradeNode, link)) return;
 				// For item-type (Vật phẩm) shops, back from craft should NOT open folder/list UI.
-			// Only open folder for thư mục (folder) type shops to keep types separated.
+				// Only open folder for thư mục (folder / folder set) type shops to keep types separated.
 				const root = loadTradeRoot(rootName);
 				const isItemShop = isItemShopRoot(root);
 				if (!isItemShop) {
-					folderUi(player, rootName, link);
+					// FIX: trước đây chỉ xử lý khi `link === ""`. Với Thư mục Set lồng
+					// trong folder (link != ""), nút Back lại mở folderUi — sai loại UI.
+					// Nay luôn leo lên cha thật để chọn đúng UI + đúng trang.
+					if (link === "" && root && root.shop_type === "folderSet") {
+						// Đang ở gốc folder set: về lại chính nó, đúng trang của item
+						const absSlot = (typeof tradeNode.slot === "number") ? tradeNode.slot : 0;
+						folderSetUi(player, rootName, "", fsetSlotToPage(absSlot));
+					} else {
+						fsetOpenParent(player, rootName, link);
+					}
 				}
 				return;
 			}
@@ -1590,7 +3400,13 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 					const root = loadTradeRoot(rootName);
 					const isItemShop = isItemShopRoot(root);
 					if (!isItemShop) {
-						folderUi(player, rootName, link);
+						// Cùng fix như sel 47: leo lên cha thật thay vì đoán theo link rỗng.
+						if (link === "" && root && root.shop_type === "folderSet") {
+							const absSlot = (typeof tradeNode.slot === "number") ? tradeNode.slot : 0;
+							folderSetUi(player, rootName, "", fsetSlotToPage(absSlot));
+						} else {
+							fsetOpenParent(player, rootName, link);
+						}
 					}
 					return;
 				}
@@ -1614,82 +3430,380 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 					return;
 				}
 			}
-		});
+		}), "enhancedTradeUi");
 }
 
 function setting(player, tradeNode, rootName, link) {
-	const current = Number(tradeNode.successRate ?? TRADE_SUCCESS_RATE);
-	new ModalFormData()
-		.title({ rawtext: [{ translate: "shopkeeper.settings.title" }] })
-		.slider(
-			{ rawtext: [{ translate: "shopkeeper.settings.successrate.label" }] },
-			0,
-			100,
-			{ defaultValue: current }
-		)
-		.show(player)
-		.then(res => {
-			if (!isPlayerValid(player)) return;
-			if (res.canceled) {
-				enhancedTradeUi(player, rootName, tradeNode, link);
-				return;
-			}
-			const value = Number(res.formValues[0]);
-			if (isNaN(value)) {
-				sendTitle(player, "shopkeeper.value.invalid");
-				return;
-			}
-			tradeNode.successRate = value;
-			const root = loadTradeRoot(rootName);
-			if (!root) return;
-		// BUG FIX: link trố đến folder cha, không phải item.
-		// Phải tìm đúng item node theo namespace trong children của folder cha.
-			const parentNode = getNode(root, link);
-			if (!parentNode) return;
-			const itemNode = (parentNode.children || []).find(c => c && c.namespace === tradeNode.namespace);
-			if (!itemNode) return;
-			itemNode.successRate = value;
-			saveTradeRoot(rootName, root);
-			sendTitle(player, "shopkeeper.success.rate.set", [String(value)]);
-			enhancedTradeUi(player, rootName, tradeNode, link);
-		});
+	if (!player.hasTag("admin")) return;
+	const back = () => enhancedTradeUi(player, rootName, tradeNode, link);
+	const root = loadTradeRoot(rootName);
+	const node = (getNode(root, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+	if (!node) return back();
+	const form = new ActionFormData().title({ translate: "shopkeeper.settings.title" })
+		.body({ rawtext: [{ translate: "shopkeeper.policy.current" }, { text: ` ${node.offerPolicyId || "default"}` },
+			{ text: "\n" }, { translate: "shopkeeper.policy.shared.warning" }] });
+	form.button({ translate: "shopkeeper.policy.assign" });
+	form.button({ translate: "shopkeeper.policy.library" });
+	form.button({ translate: "shopkeeper.settings.successrate.label" });
+	form.button({ translate: "shopkeeper.policy.edit.current" });
+	form.button({ translate: "shopkeeper.daily.order.admin.ingredient" });
+	form.button({ translate: "shopkeeper.policy.refill.now" });
+	form.button({ translate: "shopkeeper.back" });
+	_guardForm(form.show(player).then(result => {
+		if (!player.hasTag("admin")) return;
+	if (result.canceled || result.selection === 6) return back();
+		if (result.selection === 1) return policyLibraryUi(player, policyStore, back);
+	if (result.selection === 2) return editAssignedSuccessRateUi(player, policyStore, node.offerPolicyId || "default", back);
+	if (result.selection === 3) return editAssignedPolicyUi(player, policyStore, "offer", node.offerPolicyId || "default", back);
+		if (result.selection === 0) return policySelectUi(player, policyStore, "offer", node.offerPolicyId || "default", id => {
+			const latestRoot = loadTradeRoot(rootName);
+			if (!latestRoot) return back();
+			const copy = JSON.parse(JSON.stringify(latestRoot));
+			const latest = (getNode(copy, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+			if (!latest || !policyStore.get("offer", id)) return back();
+			latest.offerPolicyId = id;
+			if (!saveTradeRoot(rootName, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+			back();
+		}, back);
+	if (result.selection === 5) {
+			const policy = effectiveOfferPolicy(node);
+			const confirm = new ActionFormData().title({ translate: "shopkeeper.policy.refill.now" })
+				.body({ translate: "shopkeeper.policy.refill.confirm", with: [String(policy?.stockMax || 0)] })
+				.button({ translate: "shopkeeper.policy.apply.now" }).button({ translate: "shopkeeper.back" });
+			return _guardForm(confirm.show(player).then(answer => {
+				if (!player.hasTag("admin")) return;
+				if (answer.selection !== 0 || !policy) return back();
+				const latest = loadTradeRoot(rootName);
+				if (!latest) return back();
+				const copy = JSON.parse(JSON.stringify(latest));
+				const target = (getNode(copy, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+				if (target) {
+					target.stockRemaining = policy.stockMax;
+					target.restockAt = Date.now() + policy.restockMinutes * 60000;
+					if (!saveTradeRoot(rootName, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+				}
+				back();
+			}).catch(e => log.err("ui", e, { action: "policy.refill", rootName })), "policyRefill");
+		}
+		const storageName = node.storage ?? rootName;
+		const offset = node.storageOffset || 0;
+		const all = Storage.getAll(player, storageName) || [];
+		const ingredients = [];
+		for (let slot = 1; slot <= 9; slot++) if (all[offset + slot]) ingredients.push({ slot, item: all[offset + slot] });
+		if (!ingredients.length) { sendTitle(player, "shopkeeper.value.invalid"); return back(); }
+		_guardForm(new ModalFormData().title({ translate: "shopkeeper.daily.order.admin.ingredient" })
+			.dropdown({ translate: "shopkeeper.daily.order.admin.ingredient" }, ingredients.map(entry => ({ rawtext: [{ text: `#${entry.slot} ` }, ...getItemNameRawtext(entry.item)] })),
+				{ defaultValueIndex: Math.max(0, ingredients.findIndex(entry => entry.slot === node.dailyOrderIngredientSlot)) })
+			.show(player).then(pick => {
+				if (!player.hasTag("admin")) return;
+				if (pick.canceled) return back();
+				const latestRoot = loadTradeRoot(rootName);
+				const latest = (getNode(latestRoot, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+				if (latest && ingredients[pick.formValues[0]]) {
+					latest.dailyOrderIngredientSlot = ingredients[pick.formValues[0]].slot;
+					if (!saveTradeRoot(rootName, latestRoot)) sendTitle(player, "shopkeeper.policy.save.failed");
+				}
+				back();
+			}).catch(e => log.err("ui", e, { action: "policy.order.ingredient", rootName })), "policyOrderIngredient");
+	}).catch(e => log.err("ui", e, { action: "policy.setting", rootName })), "policySetting");
 }
 
-function craftOnce(player, storageName, sellItem, ingredients, inventory, rootName, tradeNode, link) {
-	const successRate = tradeNode.successRate ?? 100;
+/**
+ * Cộng `count` bản của `item` vào `inventory` một cách AN TOÀN.
+ *
+ * VÌ SAO KHÔNG dùng `inventory.addItem(bigStack)`:
+ *  - `ItemStack.amount` bị giới hạn bởi `maxAmount` của item đó.
+ *    Gán vượt biên ném `PropertyOutOfBoundsError`:
+ *      "Unsupported or out of bounds value set on Property: amount,
+ *       Value: 2111, Property bounds: [1, 255]"
+ *  - Item KHÔNG xếp chồng (kiếm, giáp, shulker...) có `maxAmount = 1`
+ *    → gán amount = số lần craft là lỗi NGAY, và vì lỗi ném SAU khi
+ *      removeIngredients() đã chạy, nguyên liệu mất mà không nhận được gì.
+ *
+ * Cách đúng: chia thành các stack hợp lệ (tối đa `maxAmount` mỗi stack) và
+ * addItem từng stack. `addItem` trả về ItemStack còn dư khi túi đầy.
+ *
+ * @param {Container} inventory
+ * @param {ItemStack} item mẫu (chỉ dùng làm khuôn, không bị sửa)
+ * @param {number} count số bản cần cộng
+ * @returns {{ added: number, leftovers: ItemStack[] }}
+ *   `leftovers` là DANH SÁCH stack hợp lệ (mỗi phần tử amount <= maxAmount).
+ *   KHÔNG gộp thành 1 stack: item maxAmount=1 thì không thể gộp 2 cái vào
+ *   một ItemStack — gán amount=2 sẽ ném PropertyOutOfBoundsError.
+ */
+function addItemCountSafe(inventory, item, count) {
+	let added = 0;
+	let failed = 0;
+	let uncertain = 0;
+	let remaining = Math.floor(count);
+	/** @type {ItemStack[]} */
+	const leftovers = [];
+
+	// maxAmount có thể throw trên item lạ → fallback 64 (an toàn cho mọi stack).
+	let maxStack = 64;
+	try {
+		const m = item.maxAmount;
+		if (typeof m === "number" && m >= 1) maxStack = Math.floor(m);
+	} catch (_) {}
+
+	/** Cắt `n` bản thành các stack hợp lệ rồi xếp vào danh sách dư. */
+	const pushLeftover = (n) => {
+		let left = Math.floor(n);
+		while (left > 0) {
+			const chunk = Math.min(left, maxStack);
+			try {
+				const s = item.clone();
+				s.amount = chunk;
+				leftovers.push(s);
+			} catch (e) {
+				log.err("flow", e, { action: "addItemCountSafe.leftover", item: safeTypeId(item), chunk });
+				failed += left;
+				break;
+			}
+			left -= chunk;
+		}
+	};
+
+	while (remaining > 0) {
+		const chunk = Math.min(remaining, maxStack);
+		let stack;
+		try {
+			stack = item.clone();
+			stack.amount = chunk;
+		} catch (e) {
+			// Không tạo được stack (item invalid?) → phần còn lại trả ra ngoài.
+			log.err("flow", e, { action: "addItemCountSafe.clone", item: safeTypeId(item), chunk });
+			pushLeftover(remaining);
+			remaining = 0;
+			break;
+		}
+		let rest = null;
+		try {
+			rest = inventory.addItem(stack);
+		} catch (e) {
+			log.err("flow", e, { action: "addItemCountSafe.addItem", item: safeTypeId(item), chunk });
+			// A native call can mutate before throwing. Do not emit this chunk again.
+			uncertain += chunk;
+			pushLeftover(remaining - chunk);
+			remaining = 0;
+			break;
+		}
+		// Trừ `chunk` trước để mọi nhánh dưới nhất quán về `remaining`.
+		remaining -= chunk;
+		if (rest && rest.amount > 0) {
+			// Túi đầy: phần không nhét được của chunk này + toàn bộ phần còn lại.
+			added += chunk - rest.amount;
+			pushLeftover(rest.amount);
+			pushLeftover(remaining);
+			remaining = 0;
+			break;
+		}
+		added += chunk;
+	}
+	return { added, leftovers, failed, uncertain };
+}
+
+/**
+ * Spawn toàn bộ stack dư ra trước mặt người chơi.
+ * `spawnItem` chỉ nhận một ItemStack HỢP LỆ, nên phải spawn từng phần tử.
+ */
+function spawnLeftovers(player, leftovers) {
+	if (!Array.isArray(leftovers)) return 0;
+	let spawned = 0;
+	for (const s of leftovers) {
+		if (!s || !(s.amount > 0)) continue;
+		try {
+			player.dimension.spawnItem(s, player.location);
+			spawned += s.amount;
+		} catch (e) {
+			log.err("flow", e, { action: "spawnLeftovers", item: safeTypeId(s) });
+		}
+	}
+	return spawned;
+}
+
+function reportUndeliveredReward(player, source, amount) {
+	log.err("flow", new Error("Reward delivery incomplete"), { action: source, amount });
+	try { player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { translate: "shopkeeper.reward.delivery.failed" }] }); }
+	catch (error) { log.err("flow", error, { action: "reportUndeliveredReward.notify", source, amount }); }
+}
+
+function stageMailboxReward(player, template, count, source) {
+	const ids = [];
+	let staged = 0;
+	const max = Math.max(1, Math.floor(template.maxAmount || 64));
+	for (let remaining = Math.floor(count); remaining > 0;) {
+		const amount = Math.min(remaining, max);
+		let item;
+		try { item = template.clone(); item.amount = amount; }
+		catch (error) { log.err("flow", error, { action: "stageMailboxReward.clone", source }); break; }
+		const saved = Mailbox.reserve(player, item, source);
+		if (!saved.ok) {
+			log.err("flow", new Error(saved.error), { action: "stageMailboxReward", source });
+			break;
+		}
+		ids.push(saved.id);
+		staged += amount;
+		remaining -= amount;
+	}
+	if (staged !== count) {
+		for (const id of ids) {
+			if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Pending reward cancellation failed"), { action: "stageMailboxReward.cancel", source, id, player: player.id });
+		}
+		return { ok: false, ids: [] };
+	}
+	return { ok: true, ids };
+}
+
+function deliverMailboxReward(player, ids) {
+	let queued = 0, failed = 0;
+	for (const id of ids) {
+		if (!Mailbox.activate(player, id)) {
+			log.err("flow", new Error("Reward activation failed"), { action: "deliverMailboxReward.activate", id, player: player.id });
+			failed++; continue;
+		}
+		const result = Mailbox.claim(player, id);
+		if (!result.ok) {
+			if (result.error === "full") queued++;
+			else failed++;
+		}
+	}
+	if (failed) reportUndeliveredReward(player, "deliverMailboxReward", failed);
+	return { queued, failed };
+}
+
+/** Lấy typeId an toàn (item invalid sẽ throw ở mọi property). */
+function safeTypeId(item) {
+	try { return item && item.typeId; } catch (_) { return "?"; }
+}
+
+function freshPurchaseTerms(player, rootName, tradeNode, link) {
+	const trade = activeTrade(rootName, tradeNode, link);
+	if (!trade || !isTradeOpen(trade.root, trade.node, player)) return null;
+	const storageName = trade.node.storage ?? rootName;
+	const offset = trade.node.storageOffset || 0;
+	// Only the ten slots belonging to this offer are needed. Display JSON must
+	// never authorize payment/rewards when a live ItemStack is unavailable.
+	const display = Storage.getDisplayData(storageName) || {};
+	let sellItem = null;
+	try { sellItem = Storage.getLive(player, storageName, offset); } catch (_) {}
+	if (!sellItem) return null;
+	const path = link ? `${link}/${trade.node.namespace}` : trade.node.namespace;
+	const base = [];
+	for (let slot = 1; slot <= 9; slot++) {
+		let item = null;
+		try { item = Storage.getLive(player, storageName, offset + slot); } catch (_) {}
+		if (!item && display[offset + slot]) return null;
+		base.push(item || null);
+	}
+	const reduction = effectiveReduction(player, rootName, trade.root, trade.node, path);
+	return { trade, sellItem, baseIngredients: base, path, reduction, ingredients: discountedIngredients(base, reduction), rate: trade.policy.successRate };
+}
+
+function samePurchaseTerms(sellItem, ingredients, terms) {
+	if (!terms || itemKeyOf(sellItem) !== itemKeyOf(terms.sellItem) || sellItem.amount !== terms.sellItem.amount) return false;
+	if (!Array.isArray(ingredients) || !Array.isArray(terms.ingredients) || ingredients.length !== terms.ingredients.length) return false;
+	return ingredients.every((item, index) => itemKeyOf(item) === itemKeyOf(terms.ingredients[index]) &&
+		ingredientAmount(item) === ingredientAmount(terms.ingredients[index]));
+}
+
+function refundIngredients(player, inventory, ingredients, count) {
+	for (const item of ingredients) {
+		if (!item) continue;
+		const result = addItemCountSafe(inventory, item, ingredientAmount(item) * count);
+		const spawned = spawnLeftovers(player, result.leftovers);
+		const missing = result.failed + result.uncertain + result.leftovers.reduce((n, stack) => n + stack.amount, 0) - spawned;
+		if (missing) reportUndeliveredReward(player, "refundIngredients", missing);
+	}
+}
+
+function craftOnce(player, storageName, sellItem, ingredients, inventory, rootName, tradeNode, link, expectedRate, expectedPolicy) {
+	const terms = freshPurchaseTerms(player, rootName, tradeNode, link);
+	if (!terms) { sendTitle(player, "shopkeeper.policy.blocked"); return; }
+	if (!samePurchaseTerms(sellItem, ingredients, terms) || (expectedRate !== undefined && terms.rate !== expectedRate) ||
+		(expectedPolicy !== undefined && JSON.stringify(terms.trade.policy) !== expectedPolicy)) {
+		sendTitle(player, "shopkeeper.policy.changed"); enhancedTradeUi(player, rootName, tradeNode, link); return;
+	}
+	const trade = terms.trade;
+	if (trade.stock <= 0) { showOutOfStock(player, trade); return; }
+	const successRate = terms.rate;
 	if (!hasEnoughIngredients(inventory, ingredients)) {
 		sendTitle(player, "shopkeeper.craft.missing.ingredients");
 		return;
 	}
-	removeIngredients(inventory, ingredients);
 	const roll = Math.random() * 100;
 	const isSuccess = roll < successRate;
 	if (isSuccess) {
-		const result = sellItem.clone();
-		const leftover = inventory.addItem(result);
-		if (leftover) {
-			player.dimension.spawnItem(leftover, player.location);
-			sendTitle(player, "shopkeeper.craft.full.storage");
-		} else {
-			sendTitle(player, "shopkeeper.craft.success");
+		const expected = sellItem.amount || 1;
+		const reward = stageMailboxReward(player, sellItem, expected, `sale:${rootName}`);
+		if (!reward.ok) { sendTitle(player, "shopkeeper.mailbox.stopped"); return; }
+		const questReward = prepareQuestReward(player, rootName, trade.node, sellItem, 1);
+		if (!questReward.ok) {
+			for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+			sendTitle(player, "shopkeeper.mailbox.stopped"); return;
 		}
+		const removed = removeIngredients(inventory, ingredients);
+		if (!removed.ok) {
+			if (removed.rollbackComplete) {
+				for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+				for (const id of questReward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Quest reward cancellation failed"), { action: "cancelQuestReward", id, player: player.id });
+			}
+			sendTitle(player, removed.rollbackComplete ? "shopkeeper.craft.missing.ingredients" : "shopkeeper.mailbox.write_error");
+			enhancedTradeUi(player, rootName, tradeNode, link);
+			return;
+		}
+		if (!commitSale(rootName, trade, 1)) {
+			for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+			for (const id of questReward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelQuestReward", id, player: player.id });
+			refundIngredients(player, inventory, ingredients, 1);
+			sendTitle(player, "shopkeeper.policy.save.failed"); return;
+		}
+		const delivery = deliverMailboxReward(player, reward.ids);
+		const questDelivery = recordSuccessfulTrades(player, rootName, trade.node, sellItem, 1, inventory, false, questReward);
+		if (delivery.failed || questDelivery?.failed) sendTitle(player, "shopkeeper.mailbox.write_error");
+		else if (delivery.queued) sendTitle(player, "shopkeeper.mailbox.queued", [String(delivery.queued)]);
+		else sendTitle(player, "shopkeeper.craft.success");
 		player.playSound("random.levelup", { volume: 0.5 });
 	} else {
+		const removed = removeIngredients(inventory, ingredients);
+		if (!removed.ok) {
+			sendTitle(player, removed.rollbackComplete ? "shopkeeper.craft.missing.ingredients" : "shopkeeper.mailbox.write_error");
+			enhancedTradeUi(player, rootName, tradeNode, link);
+			return;
+		}
 		sendTitle(player, "shopkeeper.craft.failure");
 		player.playSound("random.break", { volume: 0.5 });
 	}
 	enhancedTradeUi(player, rootName, tradeNode, link);
 }
 
-function craftMultiple(player, storageName, sellItem, ingredients, inventory, rootName, tradeNode, link) {
-	const successRate = tradeNode.successRate ?? 100;
+const activeMultiCrafts = new Set();
+
+function craftMultiple(player, storageName, sellItem, ingredients, inventory, rootName, tradeNode, link, expectedRate, expectedPolicy) {
+	if (activeMultiCrafts.has(player.id)) { sendTitle(player, "shopkeeper.mailbox.stopped"); return; }
+	const terms = freshPurchaseTerms(player, rootName, tradeNode, link);
+	if (!terms) { sendTitle(player, "shopkeeper.policy.blocked"); return; }
+	if (!samePurchaseTerms(sellItem, ingredients, terms) || (expectedRate !== undefined && terms.rate !== expectedRate) ||
+		(expectedPolicy !== undefined && JSON.stringify(terms.trade.policy) !== expectedPolicy)) {
+		sendTitle(player, "shopkeeper.policy.changed"); enhancedTradeUi(player, rootName, tradeNode, link); return;
+	}
+	const trade = terms.trade;
+	const policyAtPrompt = JSON.stringify(trade.policy);
+	if (trade.stock <= 0) { showOutOfStock(player, trade); return; }
+	const successRate = terms.rate;
 	let maxByIngredients = Infinity;
-	for (let mat of ingredients) {
+	const requirements = [];
+	for (const mat of ingredients) {
 		if (!mat) continue;
+		const existing = requirements.find(entry => itemMatches(entry.item, mat));
+		if (existing) existing.amount += ingredientAmount(mat);
+		else requirements.push({ item: mat, amount: ingredientAmount(mat) });
+	}
+	for (const mat of requirements) {
 		let total = 0;
 		for (let s = 0; s < inventory.size; s++) {
 			const invItem = inventory.getItem(s);
-			if (isSameItemDetailed(invItem, mat)) {
+			if (itemMatches(invItem, mat.item)) {
 				total += invItem.amount;
 			}
 		}
@@ -1700,13 +3814,18 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 		sendTitle(player, "shopkeeper.craft.missing.ingredients");
 		return;
 	}
-	const maxByInventory = getMaxCraftableByInventory(sellItem, inventory);
-	const maxPossible = Math.min(maxByIngredients, maxByInventory);
+	// Free offers have no ingredient count to bound attempts, so limit their
+	// amount to what the current inventory can hold. Paid offers may overflow
+	// into the mailbox and remain bounded by the ingredients available.
+	const inventoryLimit = requirements.length === 0
+		? getMaxCraftableByInventory(sellItem, inventory)
+		: Number.MAX_SAFE_INTEGER;
+	const maxPossible = Math.min(maxByIngredients, inventoryLimit);
 	if (maxPossible <= 0) {
-		sendTitle(player, "shopkeeper.inventory.no.space");
+		sendTitle(player, requirements.length === 0 ? "shopkeeper.inventory.full" : "shopkeeper.craft.missing.ingredients");
 		return;
 	}
-	new ModalFormData()
+	_guardForm(new ModalFormData()
 		.title({ translate: "shopkeeper.craft.multiple.title" })
 		.textField({ translate: "shopkeeper.craft.amount.input.label", with: [String(maxPossible)] }, "", { defaultValue: "1" })
 		.show(player)
@@ -1716,51 +3835,136 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 				enhancedTradeUi(player, rootName, tradeNode, link);
 				return;
 			}
-			const amount = parseInt(res.formValues[0]);
-			if (isNaN(amount) || amount <= 0 || amount > maxPossible) {
+			const amount = Number(res.formValues[0]);
+			if (!Number.isInteger(amount) || amount <= 0 || amount > maxPossible) {
 				sendTitle(player, "shopkeeper.craft.amount.invalid", [String(maxPossible)]);
 				enhancedTradeUi(player, rootName, tradeNode, link);
 				return;
 			}
-
-			// Safer incremental per-attempt loop:
-			// - Only consume ingredients for the crafts we actually attempt
-			// - Roll immediately after each removal (consistent with craftOnce)
-			// - Stops early on desync / running out
-			let successCount = 0;
-			let attempted = 0;
-			for (let i = 0; i < amount; i++) {
-				if (!hasEnoughIngredients(inventory, ingredients)) {
-					break;
-				}
-				removeIngredients(inventory, ingredients);
-				attempted++;
-				if (Math.random() * 100 < successRate) {
-					successCount++;
-				}
-			}
-
-			if (attempted === 0) {
-				sendTitle(player, "shopkeeper.craft.missing.ingredients");
+			const liveTerms = freshPurchaseTerms(player, rootName, tradeNode, link);
+			if (!liveTerms) { sendTitle(player, "shopkeeper.policy.blocked"); return; }
+			if (!samePurchaseTerms(sellItem, ingredients, liveTerms) || liveTerms.rate !== successRate ||
+				JSON.stringify(liveTerms.trade.policy) !== policyAtPrompt) {
+				sendTitle(player, "shopkeeper.policy.changed");
 				enhancedTradeUi(player, rootName, tradeNode, link);
 				return;
 			}
+			if (liveTerms.trade.stock <= 0) { showOutOfStock(player, liveTerms.trade); return; }
+			activeMultiCrafts.add(player.id);
+			let attempted = 0, successCount = 0, queued = 0;
+			const finish = reason => {
+				activeMultiCrafts.delete(player.id);
+				if (!isPlayerValid(player)) return;
+				if (successCount) {
+					sendTitle(player, "shopkeeper.craft.success.multiple", [String(successCount)]);
+					if (queued) sendTitle(player, "shopkeeper.mailbox.queued", [String(queued)]);
+					player.playSound("random.levelup", { volume: 0.5 });
+				} else if (attempted) sendTitle(player, "shopkeeper.craft.all.failed");
+				else if (reason !== "shopkeeper.mailbox.stopped") sendTitle(player, "shopkeeper.craft.missing.ingredients");
+				if (reason) sendTitle(player, reason);
+				enhancedTradeUi(player, rootName, tradeNode, link);
+			};
+			const step = () => {
+				try {
+					if (!isPlayerValid(player)) { activeMultiCrafts.delete(player.id); return; }
+					const now = freshPurchaseTerms(player, rootName, tradeNode, link);
+					if (!now || !samePurchaseTerms(sellItem, ingredients, now) || now.rate !== successRate ||
+						JSON.stringify(now.trade.policy) !== policyAtPrompt) return finish("shopkeeper.policy.changed");
+					if (now.trade.stock <= 0) return finish(null);
 
-			if (successCount > 0) {
-				const result = sellItem.clone();
-				result.amount = sellItem.amount * successCount;
-				const leftover = inventory.addItem(result);
-				if (leftover) {
-					player.dimension.spawnItem(leftover, player.location);
+					// Snapshot matching material stacks once, then simulate all attempts in memory.
+					const materials = [];
+					const ingredientMaterial = now.baseIngredients.map(item => {
+						if (!item) return -1;
+						let index = materials.findIndex(entry => itemMatches(entry.item, item));
+						if (index < 0) { index = materials.length; materials.push({ item, available: 0, consumed: 0 }); }
+						return index;
+					});
+					for (let slot = 0; slot < inventory.size; slot++) {
+						const stack = inventory.getItem(slot);
+						if (!stack) continue;
+						const index = materials.findIndex(entry => itemMatches(entry.item, stack));
+						if (index >= 0) materials[index].available += stack.amount;
+					}
+
+					const progress = playerShopProgress(player, rootName);
+					let purchases = Math.max(0, Number(progress.purchases) || 0);
+					let reduction = now.reduction;
+					let purchaseIngredients = now.ingredients;
+					const shopPolicy = effectiveShopPolicy(now.trade.root);
+					const reputationThresholds = new Set((shopPolicy?.reputation || [])
+						.map(row => Number(row.purchases)).filter(value => Number.isInteger(value) && value > purchases));
+					let rolls = 0, wins = 0;
+					while (rolls < amount && wins < now.trade.stock) {
+						const needed = new Array(materials.length).fill(0);
+						for (let i = 0; i < purchaseIngredients.length; i++) {
+							const index = ingredientMaterial[i];
+							if (index >= 0) needed[index] += ingredientAmount(purchaseIngredients[i]);
+						}
+						if (materials.some((entry, i) => entry.available < needed[i])) break;
+						for (let i = 0; i < materials.length; i++) {
+							materials[i].available -= needed[i];
+							materials[i].consumed += needed[i];
+						}
+						rolls++;
+						if (Math.random() * 100 < successRate) {
+							wins++;
+							purchases++;
+							if (reputationThresholds.has(purchases)) {
+								const nextReduction = effectiveReduction(player, rootName, now.trade.root, now.trade.node, now.path, undefined, purchases);
+								if (nextReduction !== reduction) {
+									reduction = nextReduction;
+									purchaseIngredients = discountedIngredients(now.baseIngredients, reduction);
+								}
+							}
+						}
+					}
+				if (!rolls) return finish(null);
+
+				const consumedIngredients = [];
+				for (const material of materials) {
+					if (!material.consumed) continue;
+					const item = material.item.clone();
+					ingredientAmounts.set(item, material.consumed);
+					consumedIngredients.push(item);
 				}
-				sendTitle(player, "shopkeeper.craft.success.multiple", [String(successCount)]);
-				player.playSound("random.levelup", { volume: 0.5 });
-			} else {
-				sendTitle(player, "shopkeeper.craft.all.failed");
-				player.playSound("random.break", { volume: 0.5 });
-			}
-			enhancedTradeUi(player, rootName, tradeNode, link);
-		});
+				const reward = wins ? stageMailboxReward(player, sellItem, wins * (sellItem.amount || 1), `sale:${rootName}`) : { ok: true, ids: [] };
+				if (!reward.ok) return finish("shopkeeper.mailbox.stopped");
+				const questReward = wins ? prepareQuestReward(player, rootName, now.trade.node, sellItem, wins) : { ok: true, ids: [] };
+				if (!questReward.ok) {
+					for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+					return finish("shopkeeper.mailbox.stopped");
+				}
+				const removed = removeIngredients(inventory, consumedIngredients);
+				if (!removed.ok) {
+					if (removed.rollbackComplete) {
+						for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+						for (const id of questReward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Quest reward cancellation failed"), { action: "cancelQuestReward", id, player: player.id });
+					}
+					return finish(removed.rollbackComplete ? "shopkeeper.craft.missing.ingredients" : "shopkeeper.mailbox.write_error");
+				}
+				if (wins && !commitSale(rootName, now.trade, wins)) {
+					for (const id of reward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelReward", id, player: player.id });
+					for (const id of questReward.ids) if (!Mailbox.cancel(player, id)) log.err("flow", new Error("Reward cancellation failed"), { action: "cancelQuestReward", id, player: player.id });
+					refundIngredients(player, inventory, consumedIngredients, 1);
+					return finish("shopkeeper.policy.save.failed");
+				}
+				attempted = rolls;
+				if (wins) {
+					successCount = wins;
+					const delivery = deliverMailboxReward(player, reward.ids);
+					const questDelivery = recordSuccessfulTrades(player, rootName, now.trade.node, sellItem, wins, inventory, true, questReward);
+					queued += delivery.queued + (questDelivery?.queued || 0);
+					if (delivery.failed || questDelivery?.failed) return finish("shopkeeper.mailbox.write_error");
+				}
+				finish(null);
+				} catch (error) {
+					log.err("flow", error, { action: "craftMultiple.step", rootName });
+					finish("shopkeeper.mailbox.stopped");
+				}
+			};
+			mc.system.run(step);
+		}), "craftMultiple");
 }
 
 function getMaxCraftableByInventory(item, inventory) {
@@ -1773,7 +3977,7 @@ function getMaxCraftableByInventory(item, inventory) {
 	for (let i = 0; i < inventory.size; i++) {
 		const invItem = inventory.getItem(i);
 		if (!invItem) emptySlots++;
-		else if (isSameItemDetailed(invItem, item) && invItem.amount < maxStack) {
+		else if (itemMatches(invItem, item) && invItem.amount < maxStack) {
 			partialRoom += maxStack - invItem.amount;
 		}
 	}
@@ -1800,21 +4004,21 @@ function hasEnoughIngredients(inventory, ingredients) {
 		if (!mat) continue;
 		let found = false;
 		for (let r of required) {
-			if (isSameItemDetailed(r.item, mat)) {
-				r.amount += mat.amount;
+			if (itemMatches(r.item, mat)) {
+				r.amount += ingredientAmount(mat);
 				found = true;
 				break;
 			}
 		}
 		if (!found) {
-			required.push({ item: mat, amount: mat.amount });
+			required.push({ item: mat, amount: ingredientAmount(mat) });
 		}
 	}
 	for (let req of required) {
 		let total = 0;
 		for (let i = 0; i < inventory.size; i++) {
 			const invItem = inventory.getItem(i);
-			if (isSameItemDetailed(invItem, req.item)) {
+			if (itemMatches(invItem, req.item)) {
 				total += invItem.amount;
 			}
 		}
@@ -1824,22 +4028,56 @@ function hasEnoughIngredients(inventory, ingredients) {
 }
 
 function removeIngredients(inventory, ingredients) {
-	for (let mat of ingredients) {
-		if (!mat) continue;
-		let needed = mat.amount;
-		for (let i = 0; i < inventory.size && needed > 0; i++) {
-			const invItem = inventory.getItem(i);
-			if (!isSameItemDetailed(invItem, mat)) continue;
-			if (invItem.amount <= needed) {
-				needed -= invItem.amount;
-				inventory.setItem(i, undefined);
-			} else {
-				invItem.amount -= needed;
-				inventory.setItem(i, invItem);
-				needed = 0;
+	const required = [];
+	const plan = [];
+	let remaining;
+	try {
+		for (const material of ingredients) {
+			if (!material) continue;
+			const amount = ingredientAmount(material);
+			if (!Number.isInteger(amount) || amount <= 0) return { ok: false, rollbackComplete: true };
+			const existing = required.find(entry => itemMatches(entry.item, material));
+			if (existing) existing.amount += amount;
+			else required.push({ item: material, amount });
+		}
+		remaining = required.map(entry => entry.amount);
+		for (let slot = 0; slot < inventory.size; slot++) {
+			const current = inventory.getItem(slot);
+			if (!current) continue;
+			const requirement = required.findIndex((entry, index) => remaining[index] > 0 && itemMatches(current, entry.item));
+			if (requirement < 0) continue;
+			const before = current.clone();
+			const amount = Math.min(current.amount, remaining[requirement]);
+			const after = current.amount > amount ? current.clone() : undefined;
+			if (after) after.amount -= amount;
+			plan.push({ slot, before, after });
+			remaining[requirement] -= amount;
+		}
+	} catch (error) {
+		log.err("flow", error, { action: "removeIngredients.plan" });
+		return { ok: false, rollbackComplete: true };
+	}
+	if (remaining.some(amount => amount > 0)) return { ok: false, rollbackComplete: true };
+
+	const attempted = [];
+	for (const change of plan) {
+		attempted.push(change);
+		try { inventory.setItem(change.slot, change.after); }
+		catch (error) {
+			log.err("flow", error, { action: "removeIngredients.write", slot: change.slot });
+			let rollbackComplete = true;
+			for (let i = attempted.length - 1; i >= 0; i--) {
+				const prior = attempted[i];
+				try { inventory.setItem(prior.slot, prior.before.clone()); }
+				catch (rollbackError) {
+					rollbackComplete = false;
+					log.err("flow", rollbackError, { action: "removeIngredients.rollback", slot: prior.slot });
+				}
 			}
+			return { ok: false, rollbackComplete };
 		}
 	}
+	return { ok: true, rollbackComplete: true };
 }
 
 function removeIngredient(player, storageName, sellItem, inventory, rootName, tradeNode, link) {
@@ -1860,7 +4098,7 @@ function removeIngredient(player, storageName, sellItem, inventory, rootName, tr
 		form.button(i, getItemDisplayName(item), descObj, item.typeId, item.amount);
 	}
 	form.button(49, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
-	form.show(player).then(res => {
+	_guardForm(form.show(player).then(res => {
 		if (res.selection === 49) {
 			enhancedTradeUi(player, rootName, tradeNode, link);
 			return;
@@ -1872,7 +4110,7 @@ function removeIngredient(player, storageName, sellItem, inventory, rootName, tr
 			sendTitle(player, "shopkeeper.ingredient.deleted");
 			enhancedTradeUi(player, rootName, tradeNode, link);
 		}
-	});
+	}), "removeIngredient");
 }
 
 function changeSellItem(player, storageName, inventory, rootName, tradeNode, link) {
@@ -1894,7 +4132,8 @@ function changeSellItem(player, storageName, inventory, rootName, tradeNode, lin
 	});
 }
 
-mc.system.beforeEvents.startup.subscribe(init => {
+mc.system.beforeEvents?.startup?.subscribe(init => {
+	if (!init.customCommandRegistry?.registerCommand) return;
 	init.customCommandRegistry.registerCommand({
 		name: "e:ecraft",
 		description: "Ecraft",
@@ -1906,6 +4145,8 @@ mc.system.beforeEvents.startup.subscribe(init => {
 				if (!loadTradeRoot("ecraft")) {
 					const root = {
 						namespace: "root",
+						shopId: "s_ecraft",
+						shopPolicyId: "default",
 						display_name: "Ecraft",
 						children: []
 					};
@@ -1936,61 +4177,201 @@ mc.system.beforeEvents.startup.subscribe(init => {
 	}, (ctx) => {
 		const player = ctx.sourceEntity;
 		if (player instanceof mc.Player) {
-			mc.system.run(() => migrateEntitiesCommand(player));
+			mc.system.run(() => migrateEntitiesCommand(player).catch(error => log.err("mig", error, { action: "migrateEntitiesCommand" })));
 		}
 	});
 });
 
-function migrateEntitiesCommand(player) {
+async function migrateEntitiesCommand(player) {
 	player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.start" }] });
 	let totalMerged = 0;
+	let totalFailed = 0;
 	const shops = getAllShops();
+
 	for (const shop of shops) {
 		const rootName = shop.name;
 		const root = shop.root;
-		let updated = false;
+		const plans = [];
+		let invalidSource = false;
 
-		function migrateNode(node) {
-			if (node.type === "item" && node.storage && node.storage.startsWith("trade_")) {
-				const oldStorageName = node.storage;
-				const offset = getFreeOffset(root);
-				// copy items
-				const oldItems = Storage.getAll(player, oldStorageName);
-				let hasItem = false;
-				for (let i = 0; i < 10; i++) {
-					const it = oldItems[i];
-					if (it) {
-						Storage.set(player, rootName, offset + i, it.clone());
-						hasItem = true;
+		const restoreReferences = () => {
+			for (const plan of plans) {
+				plan.node.storage = plan.oldStorage;
+				if (plan.hadOffset) plan.node.storageOffset = plan.oldOffset;
+				else delete plan.node.storageOffset;
+			}
+		};
+
+		const setSlot = (name, slot, item) => new Promise(resolve => {
+			let completed = false;
+			const finish = result => {
+				if (completed) return;
+				completed = true;
+				resolve(result === true);
+			};
+			try {
+				const accepted = Storage.set(player, name, slot, item, finish);
+				if (accepted === false) finish(false);
+			} catch (error) {
+				log.err("mig", error, { action: "migrateEntitiesCommand.set", shop: name, slot });
+				finish(false);
+			}
+		});
+
+		const rollbackCopies = async () => {
+			for (const plan of plans) {
+				for (const slot of plan.stagedSlots) {
+					if (!(await setSlot(rootName, slot, undefined))) {
+						log.err("mig", new Error("Migration rollback could not clear staged slot"), { shop: rootName, slot });
 					}
 				}
-				if (hasItem) {
-					totalMerged++;
+			}
+			if (plans.length && !Storage.flushAndVerify(rootName)) {
+				log.err("mig", new Error("Migration rollback could not be persisted"), { shop: rootName });
+			}
+		};
+
+		function collectNode(node) {
+			if (!node || typeof node !== "object") return;
+			if (node.type === "item" && typeof node.storage === "string" && node.storage.startsWith("trade_")) {
+				const oldStorage = node.storage;
+				const blockSize = 10;
+				const items = Storage.getAll(player, oldStorage);
+				const preview = Storage.getDisplayData(oldStorage) || {};
+				if (!Array.isArray(items)) {
+					invalidSource = true;
+					return;
 				}
-				// update JSON
+
+				for (let slot = 0; slot < items.length; slot++) {
+					if (slot >= blockSize && items[slot]) invalidSource = true;
+				}
+				for (const key of Object.keys(preview)) {
+					if (!/^\d+$/.test(key)) continue;
+					const slot = Number(key);
+					if (preview[key] && (slot >= blockSize || !items[slot])) invalidSource = true;
+				}
+				if (invalidSource) return;
+
+				const offset = getFreeOffset(root, rootName);
+				if (!Number.isInteger(offset) || offset < 0 || offset + blockSize - 1 > STORAGE_MAX_SLOT) {
+					invalidSource = true;
+					return;
+				}
+				plans.push({
+					node,
+					oldStorage,
+					hadOffset: Object.prototype.hasOwnProperty.call(node, "storageOffset"),
+					oldOffset: node.storageOffset,
+					items,
+					blockSize,
+					offset,
+					stagedSlots: []
+				});
 				node.storage = rootName;
 				node.storageOffset = offset;
-				updated = true;
-
-				// Clear old entity
-				for (let i = 0; i < 10; i++) {
-					Storage.set(player, oldStorageName, i, undefined);
-				}
-				Storage.deleteFor(oldStorageName, player);
 			}
-			if (node.children) node.children.forEach(migrateNode);
+			if (Array.isArray(node.children)) node.children.forEach(collectNode);
 		}
 
-		(root.children || []).forEach(migrateNode);
+		try {
+			(root.children || []).forEach(collectNode);
+		} catch (error) {
+			invalidSource = true;
+			log.err("mig", error, { action: "migrateEntitiesCommand.read", shop: rootName });
+		}
+		if (invalidSource) {
+			restoreReferences();
+			totalFailed++;
+			log.err("mig", new Error("Legacy storage could not be fully read; source retained"), { shop: rootName });
+			continue;
+		}
+		if (plans.length === 0) continue;
 
-		if (updated) {
-			saveTradeRoot(rootName, root);
+		let copyFailed = false;
+		for (const plan of plans) {
+			for (let slot = 0; slot < plan.blockSize; slot++) {
+				const item = plan.items[slot];
+				if (!item) continue;
+				// Native storage may mutate the slot before reporting failure.
+				plan.stagedSlots.push(plan.offset + slot);
+				if (!(await setSlot(rootName, plan.offset + slot, item.clone()))) {
+					copyFailed = true;
+					break;
+				}
+			}
+			if (copyFailed) break;
+		}
+		if (copyFailed) {
+			restoreReferences();
+			await rollbackCopies();
+			totalFailed++;
+			log.err("mig", new Error("Legacy storage copy failed; source retained"), { shop: rootName });
+			continue;
+		}
+
+		if (!Storage.flushAndVerify(rootName)) {
+			restoreReferences();
+			await rollbackCopies();
+			totalFailed++;
+			log.err("mig", new Error("Consolidated storage did not flush; source retained"), { shop: rootName });
+			continue;
+		}
+
+		let rootSaved = saveTradeRoot(rootName, root);
+		if (!rootSaved) {
+			try {
+				rootSaved = mc.world.getDynamicProperty("trade:" + rootName) === JSON.stringify(root);
+			} catch (_) {
+				rootSaved = false;
+			}
+		}
+		if (!rootSaved) {
+			restoreReferences();
+			await rollbackCopies();
+			totalFailed++;
+			log.err("mig", new Error("Trade root did not save; source retained"), { shop: rootName });
+			continue;
+		}
+
+		for (const plan of plans) {
+			if (plan.items.some((item, slot) => slot < plan.blockSize && item)) totalMerged++;
+			let sourceCleared = true;
+			for (let slot = 0; slot < plan.blockSize; slot++) {
+				if (!plan.items[slot]) continue;
+				if (!(await setSlot(plan.oldStorage, slot, undefined))) {
+					sourceCleared = false;
+					break;
+				}
+			}
+			if (sourceCleared) {
+				try {
+					Storage.deleteFor(plan.oldStorage, player);
+				} catch (error) {
+					sourceCleared = false;
+					log.err("mig", error, { action: "migrateEntitiesCommand.delete", shop: plan.oldStorage });
+				}
+			}
+			if (!sourceCleared) {
+				totalFailed++;
+				log.err("mig", new Error("Old storage cleanup failed after migration; retained for recovery"), { shop: plan.oldStorage });
+			}
 		}
 	}
+
 	player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.complete", with: [String(totalMerged)] }] });
+	if (totalFailed) player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.partial", with: [String(totalFailed)] }] });
 }
 
+/**
+ * Cache danh sách shop. Dựng lại chỉ khi _dataVersion đổi (có ghi dữ liệu).
+ * Nhờ vậy các UI gọi getAllShops() liên tục cũng không parse lại cây JSON.
+ */
+let _allShopsCache = null;
+let _allShopsCacheVersion = -1;
+
 function getAllShops() {
+	if (_allShopsCache && _allShopsCacheVersion === _dataVersion) return _allShopsCache;
 	const ids = getCachedDpIds();
 	const shops = [];
 	for (const id of ids) {
@@ -2008,15 +4389,18 @@ function getAllShops() {
 			name,
 			displayName: root.display_name || name,
 			shopType,
-			childCount: children.length,
+			childCount: countDisplayChildren(children),
 			root
 		});
 	}
 	shops.sort((a, b) => (a.displayName || "").localeCompare(b.displayName || ""));
+	_allShopsCache = shops;
+	_allShopsCacheVersion = _dataVersion;
 	return shops;
 }
 
-function deleteShop(player, shopName) {
+function deleteShop(player, shopName, returnTo = () => shopManagerUi(player)) {
+	if (!player.hasTag("admin")) return;
 	const root = loadTradeRoot(shopName);
 	if (!root) {
 		sendTitle(player, "shopkeeper.item.error");
@@ -2041,6 +4425,10 @@ function deleteShop(player, shopName) {
 
 	// Xóa data JSON trước
 	mc.world.setDynamicProperty("trade:" + shopName, undefined);
+	// Quan trọng: xoá cả RAM cache, nếu không shop đã xoá sẽ "tái xuất"
+	// trong getAllShops() vì _tradeRam vẫn giữ cây cũ.
+	// discardPending=true vì storage của shop này sắp bị Storage.deleteFor() xoá sạch.
+	invalidateShopCache(shopName, { discardPending: true });
 	sendTitle(player, "shopkeeper.deleted", [shopName]);
 
 	// XÓA TẤT CẢ entity tương ưng (kế cả sub-item storage trong Thư mục)
@@ -2075,26 +4463,29 @@ function deleteShop(player, shopName) {
 	});
 
 	// Refresh list
-	mc.system.run(() => shopManagerUi(player));
+	mc.system.run(returnTo);
 }
 
-function showShopActions(player, shop) {
+function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
+	log.open("showShopActions", { player: player.name, shop: shop && shop.name, type: shop && shop.shopType });
 	const isAdmin = !!player.hasTag && player.hasTag("admin");
 	const form = new ActionFormData()
 		.title({ text: `§l${shop.displayName}` })
-		.body(`NameKey: ${shop.name}\nLoại: ${shop.shopType}\nSố mục con: ${shop.childCount}`);
+		.body({ translate: "shopkeeper.manager.shop.details", with: [shop.name, shop.shopType, String(shop.childCount)] });
 
-	form.button({ text: "§aMở shop (giao diện người dùng)" });
-	form.button({ text: "§bXem Storage (xem item thô của shop)" });
+	form.button({ translate: "shopkeeper.manager.open" });
+	form.button({ translate: "shopkeeper.manager.storage" });
 	if (isAdmin) {
-		form.button({ text: "§c§lXÓA SHOP NÀY (vĩnh viễn)" });
+		form.button({ translate: "shopkeeper.manager.delete" });
+		form.button({ translate: "shopkeeper.policy.assign.shop" });
+		form.button({ translate: "shopkeeper.policy.assign.bulk" });
 	}
-	form.button({ text: "§7Quay lại danh sách" });
+	form.button({ translate: "shopkeeper.manager.back" });
 
 	mc.system.run(() => {
-		form.show(player).then(res => {
+		_guardForm(form.show(player).then(res => {
 			if (res.canceled || res.selection === undefined) {
-				mc.system.run(() => shopManagerUi(player));
+				mc.system.run(returnTo);
 				return;
 			}
 			const choice = res.selection;
@@ -2106,78 +4497,130 @@ function showShopActions(player, shop) {
 						const ch = (root.children || [])[0];
 						if (ch) enhancedTradeUi(player, shop.name, ch, "");
 						else folderUi(player, shop.name, "");
+					} else if (root && root.shop_type === "folderSet") {
+						folderSetUi(player, shop.name, "", 0);
 					} else {
 						folderUi(player, shop.name, "");
 					}
 				});
 			} else if (choice === 1) {
-				openStoragePage(player, shop.name, 0, "");
+				openStoragePage(player, shop.name, 0, "", returnTo);
 			} else if (choice === 2 && isAdmin) {
 				// Hard delete confirm
 				const confirm = new ActionFormData()
-					.title({ text: "§c§lXÁC NHẬN XÓA" })
-					.body(`Bạn có CHẮC muốn XÓA VĨNH VIỄN shop:\n"${shop.displayName}" (${shop.name})\n\n- Xóa hết JSON data\n- Dọn sạch mọi storage entity liên quan\n- Hành động KHÔNG THỂ hoàn tác!`);
-				confirm.button({ text: "§c§lXÓA NGAY" });
-				confirm.button({ text: "Hủy" });
+					.title({ translate: "shopkeeper.manager.delete.confirm.title" })
+					.body({ translate: "shopkeeper.manager.delete.confirm.body", with: [shop.displayName, shop.name] });
+				confirm.button({ translate: "shopkeeper.manager.delete.confirm.yes" });
+				confirm.button({ translate: "shopkeeper.cancel" });
 				mc.system.run(() => {
-					confirm.show(player).then(cres => {
+					_guardForm(confirm.show(player).then(cres => {
 						if (cres.selection === 0) {
-							deleteShop(player, shop.name);
+							deleteShop(player, shop.name, returnTo);
 						} else {
-							mc.system.run(() => shopManagerUi(player));
+							mc.system.run(returnTo);
 						}
-					});
+					}), "deleteShopConfirm");
 				});
+			} else if (choice === 3 && isAdmin) {
+				const root = loadTradeRoot(shop.name);
+				policySelectUi(player, policyStore, "shop", root?.shopPolicyId || "default", id => {
+					const current = loadTradeRoot(shop.name);
+					if (!current) return;
+					const copy = JSON.parse(JSON.stringify(current));
+					copy.shopPolicyId = id;
+					if (!saveTradeRoot(shop.name, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+					showShopActions(player, shop, returnTo);
+				}, () => showShopActions(player, shop, returnTo));
+			} else if (choice === 4 && isAdmin) {
+				const root = loadTradeRoot(shop.name);
+				let count = 0;
+				function visit(node) { for (const child of node.children || []) { if (child.type === "item") count++; else visit(child); } }
+				if (root) visit(root);
+				policySelectUi(player, policyStore, "offer", "default", id => {
+					const confirm = new ActionFormData().title({ translate: "shopkeeper.policy.assign.bulk" })
+						.body({ translate: "shopkeeper.policy.assign.bulk.confirm", with: [String(count), id] })
+						.button({ translate: "shopkeeper.policy.apply.now" }).button({ translate: "shopkeeper.back" });
+					_guardForm(confirm.show(player).then(answer => {
+						if (!player.hasTag("admin")) return;
+						if (answer.selection !== 0) return showShopActions(player, shop, returnTo);
+						const latest = loadTradeRoot(shop.name);
+						if (!latest) return;
+						const copy = JSON.parse(JSON.stringify(latest));
+						function assign(node) { for (const child of node.children || []) { if (child.type === "item") child.offerPolicyId = id; else assign(child); } }
+						assign(copy);
+						if (!saveTradeRoot(shop.name, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+						showShopActions(player, shop, returnTo);
+					}), "bulkPolicyConfirm");
+				}, () => showShopActions(player, shop, returnTo));
 			} else {
-				mc.system.run(() => shopManagerUi(player));
+				mc.system.run(returnTo);
 			}
-		});
+		}), "shopActions");
 	});
 }
 
-function shopManagerUi(player) {
-	const shops = getAllShops();
+function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(player)) {
+	const shops = getAllShops().filter(shop => `${shop.name} ${shop.displayName}`.toLowerCase().includes(query.toLowerCase()));
+	page = Math.max(0, Math.min(page, Math.max(0, Math.ceil(shops.length / 28) - 1)));
+	log.open("shopManagerUi", { player: player.name, shops: shops.length });
 	const form = new ChestFormData("54")
-		.title({ text: "§l§aShop Manager §7(/e:manager)" });
+		.title({ translate: "shopkeeper.manager.title" });
 
 	applyFolderPattern(form);
 
 	if (shops.length === 0) {
-		form.button(22, { text: "§7Chưa có shop nào được tạo" }, { text: "§7Dùng stick + click NPC để tạo shop (Vật phẩm hoặc Thư mục)" }, "minecraft:barrier", 1);
+		form.button(22, { translate: "shopkeeper.manager.empty" }, { translate: "shopkeeper.manager.empty.hint" }, "minecraft:barrier", 1);
 	} else {
-		for (let i = 0; i < shops.length && i < 28; i++) {
-			const shop = shops[i];
+		for (let i = 0; i < 28 && page * 28 + i < shops.length; i++) {
+			const shop = shops[page * 28 + i];
 			const row = Math.floor(i / 7) + 1;
 			const col = (i % 7) + 1;
 			const slot = row * 9 + col;
 
-			const typeBadge = shop.shopType === "item" ? "§b[Vật phẩm]" : "§6[Thư mục]";
-			const title = `${typeBadge} §f${shop.displayName}`;
+			const typeKey = shop.shopType === "item" ? "shopkeeper.manager.type.item" : shop.shopType === "folderSet" ? "shopkeeper.manager.type.folderset" : "shopkeeper.manager.type.folder";
 			const lore = {
 				rawtext: [
-					{ text: `§7NameKey: §f${shop.name}\n` },
-					{ text: `§7Loại: §f${shop.shopType}   §7Số con: §f${shop.childCount}\n` },
-					{ text: player.hasTag("admin") ? "§e[Admin] Nhấn để xem tùy chọn" : "§7Nhấn để mở shop" }
+					{ translate: "shopkeeper.manager.entry.details", with: [shop.name, shop.shopType, String(shop.childCount)] },
+					{ text: "\n" },
+					{ translate: player.hasTag("admin") ? "shopkeeper.manager.entry.admin.hint" : "shopkeeper.manager.entry.open.hint" }
 				]
 			};
-			const texture = shop.shopType === "item" ? "minecraft:emerald" : "minecraft:chest";
-			form.button(slot, { text: title }, lore, texture, 1, 0, false);
+			const texture = shop.shopType === "item" ? "minecraft:emerald" : shop.shopType === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest";
+			form.button(slot, { rawtext: [{ translate: typeKey }, { text: ` §f${shop.displayName}` }] }, lore, texture, 1, 0, false);
 		}
 	}
 
 	form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
+	form.button(48, { translate: "shopkeeper.policy.search" }, { text: query || " " }, "minecraft:compass", 1);
+	if (page > 0) form.button(50, { translate: "shopkeeper.policy.prev" }, { text: String(page) }, "minecraft:arrow", 1);
+	if ((page + 1) * 28 < shops.length) form.button(52, { translate: "shopkeeper.policy.next" }, { text: String(page + 2) }, "minecraft:arrow", 1);
 	if (player.hasTag("admin")) {
-		form.button(51, "§eDữn dẻ Storage", { rawtext: [{ text: "§7Gộp storage bị trùng và xóa rác\n§7(dùng khi có quá nhiều storage entity)" }] }, "minecraft:hopper", 1);
+		form.button(46, { translate: "shopkeeper.mailbox.admin_title" }, undefined, "minecraft:ender_chest", 1);
+		form.button(49, { translate: "shopkeeper.policy.library" }, { rawtext: [{ translate: "shopkeeper.policy.library.hint" }] }, "minecraft:book", 1);
+		form.button(51, { translate: "shopkeeper.manager.storage.cleanup" }, { translate: "shopkeeper.manager.storage.cleanup.hint" }, "minecraft:hopper", 1);
 	}
 
 	mc.system.run(() => {
-		form.show(player).then(res => {
+		_guardForm(form.show(player).then(res => {
 			if (!isPlayerValid(player)) return;
 			if (res.canceled) return;
 			const sel = res.selection;
 			if (sel === 47) {
-				return; // close
+				return onBack();
 			}
+			if (sel === 48) {
+				const returnToPreviousList = () => shopManagerUi(player, page, query, onBack);
+				_guardForm(new ModalFormData().title({ translate: "shopkeeper.policy.search" })
+					.textField({ translate: "shopkeeper.policy.search" }, "", { defaultValue: query })
+					.show(player).then(answer => answer.canceled
+						? shopManagerUi(player, page, query, onBack)
+						: shopManagerUi(player, 0, String(answer.formValues[0] || ""), returnToPreviousList)), "shopManagerSearch");
+				return;
+			}
+			if (sel === 49 && player.hasTag("admin")) return policyLibraryUi(player, policyStore, () => shopManagerUi(player, page, query, onBack));
+			if (sel === 46 && player.hasTag("admin")) return openMailboxAdminUi(player, { back: () => shopManagerUi(player, page, query, onBack) });
+			if (sel === 50 && page > 0) return shopManagerUi(player, page - 1, query, onBack);
+			if (sel === 52 && (page + 1) * 28 < shops.length) return shopManagerUi(player, page + 1, query, onBack);
 			if (sel === 51 && player.hasTag("admin")) {
 				const validShopKeys = Array.from(getAllActiveStorageNames());
 				const removed = Storage.cleanupAndMerge(validShopKeys);
@@ -2190,17 +4633,18 @@ function shopManagerUi(player) {
 			const c = sel % 9;
 			if (r >= 1 && r <= 4 && c >= 1 && c <= 7) {
 				const idx = (r - 1) * 7 + (c - 1);
-				if (idx >= 0 && idx < shops.length) clickedIndex = idx;
+				if (idx >= 0 && page * 28 + idx < shops.length) clickedIndex = page * 28 + idx;
 			}
 			if (clickedIndex === -1) return;
 
 			const shop = shops[clickedIndex];
-			showShopActions(player, shop);
-		});
+			showShopActions(player, shop, () => shopManagerUi(player, page, query, onBack));
+		}), "shopManagerUi");
 	});
 }
 
-function openStoragePage(player, storageName, page, searchKey) {
+function openStoragePage(player, storageName, page, searchKey, onBack = () => shopManagerUi(player)) {
+	log.open("openStoragePage", { player: player.name, storageName, page, searchKey });
 	const all = Storage.getAll(player, storageName);
 	const contentSlots = [];
 	for (let row = 1; row <= 4; row++) {
@@ -2218,9 +4662,13 @@ function openStoragePage(player, storageName, page, searchKey) {
 			continue;
 		}
 		const name = (item.nameTag ?? "").toLowerCase();
-		const type = item.typeId.toLowerCase();
+		const type = (item.typeId ?? "").toLowerCase();
 		const keyLower = searchKey.toLowerCase();
-		if (name.includes(keyLower) || type.includes(keyLower)) {
+		// Tìm cả localizationKey: người dùng gõ tên đã bản địa hoá (vd "Red Bundle")
+		// thì key thô ("item.red_bundle") không khớp — phải dò thêm key.
+		let lk = "";
+		try { lk = (plainLocalizationKey(item) ?? "").toLowerCase(); } catch (_) {}
+		if (name.includes(keyLower) || type.includes(keyLower) || (lk !== "" && lk.includes(keyLower))) {
 			filtered.push({ item, slot: i });
 		}
 	}
@@ -2245,6 +4693,7 @@ function openStoragePage(player, storageName, page, searchKey) {
 			".": { texture: "minecraft:compass", itemName: { translate: "shopkeeper.search" }, itemDesc: searchKey ? { rawtext: [{ translate: "shopkeeper.search.key", with: [searchKey] }] } : { rawtext: [{ translate: "shopkeeper.search.hint" }] }, stackAmount: 1 }
 		}
 	);
+	form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
 	for (let i = 0; i < pageSize; i++) {
 		const data = filtered[page * pageSize + i];
 		if (!data) continue;
@@ -2263,16 +4712,17 @@ function openStoragePage(player, storageName, page, searchKey) {
 		);
 	}
 	mc.system.run(() => {
-		form.show(player).then(res => {
+		_guardForm(form.show(player).then(res => {
 			if (res.canceled) return;
 			if (res.selection === undefined) return;
 			const selected = res.selection;
+			if (selected === 47) return onBack();
 			if (selected === 48) {
-				openStoragePage(player, storageName, page - 1, searchKey);
+				openStoragePage(player, storageName, page - 1, searchKey, onBack);
 				return;
 			}
 			if (selected === 50) {
-				openStoragePage(player, storageName, page + 1, searchKey);
+				openStoragePage(player, storageName, page + 1, searchKey, onBack);
 				return;
 			}
 			if (selected === 49) {
@@ -2280,11 +4730,11 @@ function openStoragePage(player, storageName, page, searchKey) {
 					.title({ translate: "shopkeeper.search.title" })
 					.textField({ translate: "shopkeeper.search.input.label" }, "", { defaultValue: searchKey ?? "" });
 				mc.system.run(() => {
-					modal.show(player).then(r => {
-						if (r.canceled) return;
+					_guardForm(modal.show(player).then(r => {
+						if (r.canceled) return openStoragePage(player, storageName, page, searchKey, onBack);
 						const newKey = r.formValues[0] ?? "";
-						openStoragePage(player, storageName, 0, newKey);
-					});
+						openStoragePage(player, storageName, 0, newKey, () => openStoragePage(player, storageName, page, searchKey, onBack));
+					}), "storageSearch");
 				});
 				return;
 			}
@@ -2312,8 +4762,8 @@ function openStoragePage(player, storageName, page, searchKey) {
 					return;
 				}
 			}
-			openStoragePage(player, storageName, page, searchKey);
-		});
+			openStoragePage(player, storageName, page, searchKey, onBack);
+		}), "openStoragePage");
 	});  // close the system.run for restricted execution (form.show)
 }
 
@@ -2363,7 +4813,7 @@ function selectItemFromInventory(player, previewItem, callback) {
 		}
 	}
 	mc.system.run(() => {
-		form.show(player).then(res => {
+		_guardForm(form.show(player).then(res => {
 			if (res.canceled) return;
 			if (res.selection === 49) {
 				callback(null);
@@ -2373,7 +4823,7 @@ function selectItemFromInventory(player, previewItem, callback) {
 				const invIndex = res.selection - 9;
 				callback(invIndex);
 			}
-		});
+		}), "selectItemFromInventory");
 	});
 }
 
@@ -2386,7 +4836,7 @@ function editFolderProperties(player, rootName, link) {
 	const subVal = node.sub_name ?? "";
 	const texVal = node.texture ?? "minecraft:chest";
 	const glintVal = node.glint ?? false;
-	new ModalFormData()
+	_guardForm(new ModalFormData()
 		.title({ translate: "shopkeeper.folder.properties.title" })
 		.textField({ translate: "shopkeeper.folder.properties.name.label" }, "", { defaultValue: nameVal })
 		.textField({ translate: "shopkeeper.folder.properties.subname.label" }, "", { defaultValue: subVal })
@@ -2406,7 +4856,7 @@ function editFolderProperties(player, rootName, link) {
 			saveTradeRoot(rootName, root);
 			sendTitle(player, "shopkeeper.folder.properties.updated");
 			folderUi(player, rootName, link);
-		});
+		}), "editFolderProperties");
 }
 
 mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
@@ -2424,6 +4874,20 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 			enhancedTradeUi(player, name, targetNode, backLink);
 			return;
 		}
+		if (targetNode && targetNode.type === "folderSet") {
+			folderSetUi(player, name, link, 0);
+			return;
+		}
+		if (root.shop_type === "folderSet") {
+			// Link trỏ vào 1 slot set? (message có thể là "fset_1/3" khi admin copy từ lore)
+			const tail = link.includes("/") ? link.split("/").pop() : link;
+			if (tail && /^\d+$/.test(tail)) {
+				folderSetUi(player, name, getParentLink(link), fsetSlotToPage(Number(tail)));
+				return;
+			}
+			folderSetUi(player, name, link, 0);
+			return;
+		}
 		if (isItemShopRoot(root) && (link === "" || !link)) {
 			const ch = (root.children || [])[0];
 			enhancedTradeUi(player, name, ch, "");
@@ -2437,8 +4901,14 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
  * Lấy tập hợp tất cả storage name đang được sử dụng bởi các shop còn tồn tại.
  * Bao gồm: tên root shop + storage của các item con (kế cả sub-item trong Thư mục).
  * Dùng để bảo vệ entity của shop/item còn active, không bị dọn nhầm.
+ * Cache theo _dataVersion: GC chạy mỗi 60s và hàm này cũng bị gọi gián tiếp
+ * từ Storage.set(), nên không thể walk cây JSON mỗi lần.
  */
+let _activeStorageCache = null;
+let _activeStorageCacheVersion = -1;
+
 function getAllActiveStorageNames() {
+	if (_activeStorageCache && _activeStorageCacheVersion === _dataVersion) return _activeStorageCache;
 	const ids = getCachedDpIds();
 	const active = new Set();
 	for (const id of ids) {
@@ -2460,27 +4930,93 @@ function getAllActiveStorageNames() {
 		}
 		(root.children || []).forEach(walk);
 	}
+	_activeStorageCache = active;
+	_activeStorageCacheVersion = _dataVersion;
 	return active;
 }
 
 /**
- * Garbage collector: chạy mỗi giây.
- * Quét tất cả storage entities.
- * Chỉ xóa entity nếu nameKey của nó KHÔNG còn được tham chiếu bởi BẤT KỸ shop/item nào còn tồn tại (dựa trên getAllActiveStorageNames).
- * Điều này đảm bảo: entity của shop còn tồn tại (kế cả item con bên trong Thư mục) sẽ KHÔNG bị xóa.
+ * Garbage collector: chỉ chạy khi storage thực sự có thay đổi.
+ * Trước đây quét mù mỗi 60s (getEntities cả 3 dimension) dù không có gì đổi.
+ * Giờ dùng dirty flag từ Storage: nếu không có set/add/clear/delete nào kể từ
+ * lần GC gần nhất thì bỏ qua hoàn toàn.
  */
-function cleanupOrphanedStorageEntities() {
+function cleanupOrphanedStorageEntities(force = false) {
+	if (!force) {
+		const dirty = (typeof Storage.consumeStorageDirty === "function") ? Storage.consumeStorageDirty() : true;
+		if (!dirty) return;
+	}
 	const activeStorages = getAllActiveStorageNames();
 	const validShopKeys = Array.from(activeStorages);
 
 	const removed = Storage.cleanupAndMerge(validShopKeys);
 	if (removed > 0) {
-		console.warn(`[Shopkeeper] Tự động dọn dẻ và gộp ${removed} storage entity bị trùng/rác.`);
+		log.gc("cleanupAndMerge", { removed });
 	}
 }
 
-// Chạy dọn dẻ mỗi 60 giây (1200 ticks) để gộp entity trùng và xóa rác
-mc.system.runInterval(cleanupOrphanedStorageEntities, 1200);
+/**
+ * Sweep cache shulker quá hạn (định kỳ, tần suất thấp — ~30 phút).
+ * Chặn DP key phình vô hạn do cache shulker cũ tích tụ.
+ */
+function sweepShulkerCache() {
+	try {
+		if (typeof sweepExpiredShulkerCache === "function") {
+			const n = sweepExpiredShulkerCache();
+			if (n > 0) log.gc("shulker cache swept", { cleaned: n });
+		}
+	} catch (e) {
+		log.err("gc", e, { action: "sweepShulkerCache" });
+	}
+}
 
-// Chạy một lần sớm sau khi script load để dọn orphan ngay khi vào world
-mc.system.runTimeout(cleanupOrphanedStorageEntities, 100);
+// Chạy GC mỗi 60 giây (1200 ticks) — nhưng chỉ thực thi khi storage bẩn.
+mc.system.runInterval(() => cleanupOrphanedStorageEntities(false), 1200);
+
+// Sweep shulker cache quá hạn mỗi ~30 phút (36000 ticks).
+mc.system.runInterval(sweepShulkerCache, 36000);
+
+// Balo di động: bám theo admin đang cầm item shopkeeper:balo.
+try { initBalo(); }
+catch (e) { log.err("entity", e, { action: "initBalo" }); }
+
+// Keep a durable directory of players for the admin mailbox, including players
+// whose mailbox is currently empty.
+mc.world.afterEvents.playerSpawn.subscribe(({ player, initialSpawn }) => {
+	if (initialSpawn) mc.system.run(() => {
+		const newItems = Mailbox.unread(player);
+		Mailbox.touch(player);
+		if (newItems) player.sendMessage({ rawtext: [
+			{ translate: "shopkeeper.prefix" },
+			{ translate: "shopkeeper.mailbox.new_items", with: [String(newItems)] }
+		] });
+	});
+});
+
+// Chạy một lần sớm sau khi script load để dọn orphan ngay khi vào world (buộc chạy).
+mc.system.runTimeout(() => cleanupOrphanedStorageEntities(true), 100);
+
+// world.beforeEvents.worldUnload does not exist; use the last player leaving as
+// the writable flush path, with shutdown as a best-effort fallback.
+function flushAndStopFlusher(tag) {
+	try {
+		if (Storage && typeof Storage.flushNow === "function") Storage.flushNow();
+	} catch (e) {
+		log.err("disk", e, { action: "flushAndStopFlusher", tag });
+	} finally {
+		try { if (Storage && typeof Storage.stopFlusher === "function") Storage.stopFlusher(); }
+		catch (e) { log.err("disk", e, { action: "stopFlusher", tag }); }
+		log.disk("flushAndStopFlusher", { tag });
+	}
+}
+
+try {
+	mc.world.afterEvents.playerLeave.subscribe(event => {
+		Mailbox.markLeft(event.playerId);
+		if (mc.world.getAllPlayers().length === 0) flushAndStopFlusher("playerLeave.last");
+	});
+} catch (e) { log.err("disk", e, { action: "playerLeave.flush.subscribe" }); }
+
+try {
+	mc.system.beforeEvents.shutdown.subscribe(() => flushAndStopFlusher("shutdown"));
+} catch (e) { log.err("disk", e, { action: "shutdown.flush.subscribe" }); }

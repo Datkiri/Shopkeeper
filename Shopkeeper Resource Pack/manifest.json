@@ -1,11 +1,19 @@
 {
 	"format_version": 2,
 	"header": {
-		"name": "§l§aShopkeeper MCPE 1.21.130",
+		"name": "§l§aShopkeeper MCPE",
 		"description": "§l§b©Datkiri001",
 		"uuid": "7e3f1d8a-5c92-4b67-9f14-2a8d6e3c7b51",
-		"version": [1, 5, 0],
-		"min_engine_version": [1, 21, 0]
+		"version": [
+			1,
+			5,
+			1
+		],
+		"min_engine_version": [
+			1,
+			26,
+			32
+		]
 	},
 	"metadata": {
 		"authors": [
@@ -17,13 +25,21 @@
 		{
 			"type": "resources",
 			"uuid": "b4c8e271-9d53-4f0a-a62e-7c1d5b8f3e94",
-			"version": [1, 5, 0]
+			"version": [
+			1,
+			5,
+			1
+			]
 		}
 	],
 	"dependencies": [
 		{
-			"uuid": "d9a7f3c5-1e84-4b2f-8c67-5e2a9d1b6f30",
-			"version": [1, 5, 0]
+			"uuid": "c4f2a9d1-6e8b-4c7a-9f53-1a7e3b9d2c40",
+			"version": [
+			1,
+			3,
+			1
+			]
 		}
 	]
 }
