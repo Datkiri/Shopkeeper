@@ -761,6 +761,56 @@ class ItemStorage {
 		return { x, y: this.HIDDEN_Y, z };
 	}
 
+	/** Danh sách dimension dùng chung cho MỌI truy vấn storage (tránh hardcode rời rạc). */
+	_getDimensions() {
+		return ["overworld", "nether", "the_end"];
+	}
+
+	/**
+	 * Set các tag HỢP LỆ của một shop, box 1–10.
+	 * Dùng Set.has() để nhận diện chính xác — KHÔNG dùng substring
+	 * (substring khiến xoá "alpha" xoá nhầm entity của "alphabet").
+	 */
+	_shopTagSet(nameKey) {
+		const set = new Set();
+		for (let box = 1; box <= 10; box++) {
+			set.add(this.baseNamespace + ":" + nameKey + "#" + box);
+		}
+		return set;
+	}
+
+	/**
+	 * Tìm toàn bộ entity storage của một shop trong MỘT dimension.
+	 * Query rộng theo tag chung rồi lọc chính xác bằng Set.has().
+	 * @returns {Array<{entity:object, box:number}>}
+	 */
+	_findShopEntitiesInDimension(dim, tagSet) {
+		const out = [];
+		if (!dim || typeof dim.getEntities !== "function") return out;
+		let all = [];
+		try {
+			// Chỉ lọc theo type rồi dùng Set.has() ở dưới — KHÔNG dựa vào tag chung
+			// "shopstorage" (có thể thiếu trên entity dữ liệu cũ) và KHÔNG substring
+			// (substring khiến "alpha" khớp nhầm tag của "alphabet").
+			all = dim.getEntities({ type: this.ENTITY_TYPE });
+		} catch (e) {
+			log.err("entity", e, { action: "findShopEntities.getEntities", dim: dim.id });
+			return out;
+		}
+		for (const entity of all) {
+			try {
+				const tags = (typeof entity.getTags === "function") ? entity.getTags() : [];
+				for (const t of tags) {
+					if (!tagSet.has(t)) continue;
+					const box = Number(t.slice(t.lastIndexOf("#") + 1));
+					out.push({ entity, box });
+					break; // mỗi entity chỉ tính 1 lần dù có nhiều tag trùng shop
+				}
+			} catch (_) {}
+		}
+		return out;
+	}
+
 	_getOrCreateEntity(nameKey, boxIndex = 1, player = null) {
 		const cacheKey = nameKey + "#" + boxIndex;
 		const cached = this._entityCache.get(cacheKey);
@@ -781,7 +831,7 @@ class ItemStorage {
 		let dim = (player && player.dimension) ? player.dimension : mc.world.getDimension("overworld");
 
 		let existing = [];
-		const dimensions = ["overworld", "nether", "the_end"];
+		const dimensions = this._getDimensions();
 		for (const dName of dimensions) {
 			try {
 				const d = mc.world.getDimension(dName);
@@ -884,7 +934,7 @@ class ItemStorage {
 		}
 
 		const tag = this.baseNamespace + ":" + nameKey + "#" + boxIndex;
-		const dimensions = ["overworld", "nether", "the_end"];
+		const dimensions = this._getDimensions();
 		for (const dName of dimensions) {
 			try {
 				const d = mc.world.getDimension(dName);
@@ -1259,83 +1309,152 @@ class ItemStorage {
 	clear(player, nameKey) {
 		if (!nameKey) return;
 		log.flow("clear", { shop: nameKey, player: player && player.name });
-		// Bỏ mọi thay đổi chưa flush của shop này trước khi xoá sạch.
+
+		// Dọn DP/RAM/live cache đúng một lần, không phụ thuộc entity/dimension.
 		this._dirty.delete(nameKey);
 		this._dpDelete(nameKey);
 		this._ramDelete(nameKey);
 		this._clearLiveFor(nameKey);
 		this.markStorageDirty();
-		const dim = (player && player.dimension) ? player.dimension : mc.world.getDimension("overworld");
-		for (let box = 1; box <= 10; box++) {
-			const tag = this.baseNamespace + ":" + nameKey + "#" + box;
+
+		// Shulker cache: xoá đúng một lần, bất kể shop có entity trong dimension
+		// của player hay không (entity có thể nằm ở nether/end).
+		try {
+			deleteAllForStorage(nameKey);
+		} catch (err) {
+			log.err("cache", err, { action: "clear deleteAllForStorage", shop: nameKey });
+		}
+
+		const tagSet = this._shopTagSet(nameKey);
+
+		// --- Giai đoạn 1: thu thập entity + xoá item ở MỌI dimension, MỌI box ---
+		// Mỗi dimension xử lý độc lập: lỗi ở dimension này không dừng các dimension khác.
+		const collected = []; // { entity, box, dimName }
+		for (const dimName of this._getDimensions()) {
+			let dim = null;
 			try {
-				const ents = dim.getEntities({
-					type: this.ENTITY_TYPE,
-					tags: [tag]
-				});
-				for (const entity of ents) {
-					const container = this._getContainer(entity);
-					if (container) {
-						for (let i = 0; i < this.MAX_SLOTS; i++) {
-							container.setItem(i, undefined);
-						}
-						deleteAllForStorage(nameKey);
-						this._pruneBoxIfEmpty(nameKey, box, entity);
-					}
-				}
+				dim = mc.world.getDimension(dimName);
 			} catch (err) {
-				log.err("entity", err, { action: "clear", shop: nameKey, box });
+				log.err("entity", err, { action: "clear getDimension", shop: nameKey, dim: dimName });
+				continue;
+			}
+			if (!dim) continue;
+
+			let found = [];
+			try {
+				found = this._findShopEntitiesInDimension(dim, tagSet);
+			} catch (err) {
+				log.err("entity", err, { action: "clear findEntities", shop: nameKey, dim: dimName });
+				continue;
+			}
+			log.entity("clear: found", { shop: nameKey, dim: dimName, found: found.length, boxes: found.map(f => f.box) });
+
+			let processed = 0;
+			for (const { entity, box } of found) {
+				try {
+					const container = this._getContainer(entity);
+					if (!container) continue;
+					for (let i = 0; i < this.MAX_SLOTS; i++) {
+						container.setItem(i, undefined);
+					}
+					collected.push({ entity, box, dimName });
+					processed++;
+				} catch (err) {
+					log.err("entity", err, { action: "clear wipe container", shop: nameKey, dim: dimName, box, entityId: entity && entity.id });
+				}
+			}
+			log.entity("clear: processed", { shop: nameKey, dim: dimName, found: found.length, processed });
+		}
+
+		// --- Giai đoạn 2: prune entity rỗng, xử lý box 1 SAU CÙNG ---
+		// Box 1 chỉ bị xoá khi không còn box nào khác có item. Nếu prune ngay
+		// trong giai đoạn 1 (box 1 trước), các box sau mới rỗng → box 1 rỗng bị sót.
+		const boxOrder = (a, b) => {
+			if (a.box === 1 && b.box !== 1) return 1;
+			if (a.box !== 1 && b.box === 1) return -1;
+			return a.box - b.box;
+		};
+		collected.sort(boxOrder);
+		let pruned = 0;
+		for (const { entity, box, dimName } of collected) {
+			try {
+				this._pruneBoxIfEmpty(nameKey, box, entity);
+				pruned++;
+			} catch (err) {
+				log.err("entity", err, { action: "clear prune", shop: nameKey, dim: dimName, box });
 			}
 		}
+		log.entity("clear: pruned", { shop: nameKey, entities: collected.length, pruned });
 	}
 
 	deleteFor(nameKey, player = null) {
 		if (!nameKey) return;
 		log.flow("deleteFor", { shop: nameKey, player: player && player.name });
+
+		// Xoá DP/RAM/entity cache/live cache đúng một lần.
 		this._dirty.delete(nameKey);
 		this._dpDelete(nameKey);
 		this._ramDelete(nameKey);
 		this._clearEntityCacheFor(nameKey);
 		this._clearLiveFor(nameKey);
 		this.markStorageDirty();
-		const dim = (player && player.dimension) ? player.dimension : mc.world.getDimension("overworld");
 
-		deleteAllForStorage(nameKey);
-		for (let box = 1; box <= 10; box++) {
-			const tag = this.baseNamespace + ":" + nameKey + "#" + box;
-			try {
-				const ents = dim.getEntities({
-					type: this.ENTITY_TYPE,
-					tags: [tag]
-				});
-				for (const e of ents) {
-					this.forceRemoveEntity(e);
-				}
-			} catch (err) {
-				log.err("entity", err, { action: "deleteFor box", shop: nameKey, box });
-			}
-		}
-
+		// Shulker cache — không phụ thuộc có entity hay player.dimension.
 		try {
-			const all = dim.getEntities({
-				type: this.ENTITY_TYPE,
-				tags: ["shopstorage"]
-			});
-			for (const e of all) {
-				try {
-					const tags = (typeof e.getTags === "function") ? e.getTags() : [];
-					if (tags.some(t => t.includes(nameKey))) {
-						this.forceRemoveEntity(e);
-					}
-				} catch (_) {}
-			}
+			deleteAllForStorage(nameKey);
 		} catch (err) {
-			log.err("entity", err, { action: "deleteFor broad", shop: nameKey });
+			log.err("cache", err, { action: "deleteFor deleteAllForStorage", shop: nameKey });
 		}
+
+		// Nhận diện chính xác bằng Set.has() — không substring.
+		// "alpha" sẽ KHÔNG khớp tag của "alphabet".
+		const tagSet = this._shopTagSet(nameKey);
+		let totalFound = 0;
+		let totalRemoved = 0;
+
+		// Duyệt đủ 3 dimension, mỗi dimension độc lập try/catch.
+		for (const dimName of this._getDimensions()) {
+			let dim = null;
+			try {
+				dim = mc.world.getDimension(dimName);
+			} catch (err) {
+				log.err("entity", err, { action: "deleteFor getDimension", shop: nameKey, dim: dimName });
+				continue;
+			}
+			if (!dim) continue;
+
+			let found = [];
+			try {
+				found = this._findShopEntitiesInDimension(dim, tagSet);
+			} catch (err) {
+				log.err("entity", err, { action: "deleteFor findEntities", shop: nameKey, dim: dimName });
+				continue;
+			}
+			log.entity("deleteFor: found", { shop: nameKey, dim: dimName, found: found.length, boxes: found.map(f => f.box) });
+			totalFound += found.length;
+
+			let removed = 0;
+			for (const { entity, box } of found) {
+				try {
+					this.forceRemoveEntity(entity);
+					removed++;
+				} catch (err) {
+					log.err("entity", err, { action: "deleteFor forceRemove", shop: nameKey, dim: dimName, box, entityId: entity && entity.id });
+				}
+			}
+			totalRemoved += removed;
+			log.entity("deleteFor: processed", { shop: nameKey, dim: dimName, found: found.length, removed });
+		}
+
+		// Dọn cache entity/live lần cuối: forceRemoveEntity có thể đã đụng vào entity
+		// ở dimension khác trong lúc retry next tick.
+		this._clearEntityCacheFor(nameKey);
+		this._clearLiveFor(nameKey);
+		log.entity("deleteFor: done", { shop: nameKey, found: totalFound, removed: totalRemoved });
 	}
 
 	cleanupAndMerge(validShopKeys) {
-		const dimensions = ["overworld", "nether", "the_end"];
+		const dimensions = this._getDimensions();
 		let removedCount = 0;
 		try {
 			for (const dimName of dimensions) {
