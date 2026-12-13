@@ -32,6 +32,10 @@ Các file sau có nguồn gốc từ Chest UI và đã được điều chỉnh 
 | Bedrock 1.26.30 | `b5397cd` |
 | Bedrock 1.26.40 | `115d95c` |
 | Bedrock 1.26.50 | fork [`AdemonG1tHub/Chest-UI`](https://github.com/AdemonG1tHub/Chest-UI.git) commit `d2771a8` ("update typeids for v26.50") — **cảm ơn AdemonG1tHub** đã cập nhật bảng type ID cho bản 26.50. |
+| Bedrock 1.26.60 | **Tự fork** từ dữ liệu registry [`PrismarineJS/minecraft-data`](https://github.com/PrismarineJS/minecraft-data) (`bedrock/1.26.60/items.json`), đối chéo với [`NiclasOlofsson/MiNET`](https://github.com/NiclasOlofsson/MiNET) (BDS `items-runtime.json`, tag `v1.26.60.30`). |
+| Bedrock 1.26.70 | **Tự fork** từ [`PrismarineJS/minecraft-data`](https://github.com/PrismarineJS/minecraft-data) branch `bedrock_1_26_70` (`data/bedrock/1.26.70/items.json`). |
+
+> Repo gốc và các fork công khai của Chest UI **chưa có** bảng type ID cho 26.60/26.70. Hai bản này được tự sinh từ registry Bedrock thật (PrismarineJS, giấy phép MIT), map aux vẫn giữ từ bản 26.50 của Chest UI (CC BY 4.0). File sinh ra nằm trong `build/typeids/`. **Cảm ơn PrismarineJS và NiclasOlofsson** đã cung cấp dữ liệu registry mở.
 
 Mỗi file `.mcaddon` trong mục Releases được đóng gói với `typeIds.js` của đúng bản tương ứng. Xem thêm trong [README](./README.md#nhiều-bản-minecraft).
 

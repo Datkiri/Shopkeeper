@@ -65,10 +65,17 @@ Script API của Bedrock **không có** hàm nào để đọc số phiên bản
 | `Shopkeeper-Bedrock-1.26.30.mcaddon` | Bedrock **1.26.30** | commit `b5397cd` |
 | `Shopkeeper-Bedrock-1.26.40.mcaddon` | Bedrock **1.26.40** | commit `115d95c` |
 | `Shopkeeper-Bedrock-1.26.50.mcaddon` | Bedrock **1.26.50** | fork `AdemonG1tHub/Chest-UI` commit `d2771a8` |
+| `Shopkeeper-Bedrock-1.26.60.mcaddon` | Bedrock **1.26.60** | **tự fork** — registry `minecraft-data/bedrock/1.26.60` |
+| `Shopkeeper-Bedrock-1.26.70.mcaddon` | Bedrock **1.26.70** | **tự fork** — registry `minecraft-data/bedrock/1.26.70` (branch `bedrock_1_26_70`) |
 
 Chọn đúng file theo phiên bản Bedrock đang chạy rồi import như hướng dẫn ở trên. Dùng nhầm bản vẫn chạy bình thường, nhưng một số item/block thêm mới có thể hiển thị sai icon trong Chest UI.
 
 > Các bản dùng chung manifest `min_engine_version = 1.26.32`; nếu máy bạn cũ hơn 1.26.32 hãy cập nhật Bedrock trước khi import. Bản 1.26.50 bỏ các `*_double_slab` (Bedrock đã gỡ), nên bảng typeIds của bản này ít entry hơn nhưng vẫn đầy đủ item đang dùng.
+
+**Về 2 bản tự fork (1.26.60 / 1.26.70):** repo gốc và các fork của Chest UI **chưa có** typeIds cho 2 bản này. Mình tự sinh bảng ID từ dữ liệu registry Bedrock thật:
+- **Nguồn ID**: [`PrismarineJS/minecraft-data`](https://github.com/PrismarineJS/minecraft-data) — `data/bedrock/1.26.60/items.json` (2080 entry) và branch `bedrock_1_26_70` → `data/bedrock/1.26.70/items.json` (2109 entry). Đối chéo với [`NiclasOlofsson/MiNET`](https://github.com/NiclasOlofsson/MiNET) (BDS `items-runtime.json`, tag `v1.26.60.30`) — **97% entry khớp**, xác nhận ID đáng tin.
+- Map **aux** (`typeIdToDataId`) giữ nguyên từ bản 26.50 (bảng này ổn định qua các bản).
+- File kết quả lưu tại `build/typeids/typeIds-1.26.{60,70}.js` để build lại. Có block mới như `disc_press`, `ice_crystal`, `icicle` (26.60) và `brittle_ice`, `calcite_*`, `packed_ice_bricks`, `snow_bricks`, `chiseled_soulshale` (26.70).
 
 ---
 
@@ -255,7 +262,10 @@ Shopkeeper/
 ├── Shopkeeper-Bedrock-1.26.20.mcaddon  # bản cho Bedrock 1.26.20
 ├── Shopkeeper-Bedrock-1.26.30.mcaddon  # bản cho Bedrock 1.26.30
 ├── Shopkeeper-Bedrock-1.26.40.mcaddon  # bản cho Bedrock 1.26.40
-└── Shopkeeper-Bedrock-1.26.50.mcaddon  # bản cho Bedrock 1.26.50 (typeIds từ fork)
+├── Shopkeeper-Bedrock-1.26.50.mcaddon  # bản cho Bedrock 1.26.50 (typeIds từ fork)
+├── Shopkeeper-Bedrock-1.26.60.mcaddon  # bản cho Bedrock 1.26.60 (typeIds tự fork)
+├── Shopkeeper-Bedrock-1.26.70.mcaddon  # bản cho Bedrock 1.26.70 (typeIds tự fork)
+└── build/typeids/                      # typeIds.js tự fork cho 26.60/26.70
 ```
 
 ---
@@ -300,9 +310,36 @@ build_one() {
 build_one 1.26.20 24f76f7
 build_one 1.26.30 b5397cd
 build_one 1.26.40 115d95c
+
+# 1.26.50: typeIds từ fork AdemonG1tHub
+git clone --depth 50 https://github.com/AdemonG1tHub/Chest-UI.git /tmp/Chest-UI-2650
+mkdir -p /tmp/shopkeeper-build-1.26.50
+cp -r "Shopkeeper Behavior Pack" "Shopkeeper Resource Pack" /tmp/shopkeeper-build-1.26.50/
+cp /tmp/Chest-UI-2650/BP/scripts/extensions/typeIds.js \
+  "/tmp/shopkeeper-build-1.26.50/Shopkeeper Behavior Pack/scripts/extensions/typeIds.js"
+( cd /tmp/shopkeeper-build-1.26.50 && zip -r -q "/tmp/shopkeeper-1.26.50.mcaddon" \
+    "Shopkeeper Behavior Pack" "Shopkeeper Resource Pack" -x "*.DS_Store" "*/node_modules/*" )
+mv /tmp/shopkeeper-1.26.50.mcaddon "Shopkeeper-Bedrock-1.26.50.mcaddon"
+
+# 1.26.60 / 1.26.70: typeIds tự fork đã lưu trong repo
+build_self() {
+  ver="$1"
+  work="/tmp/shopkeeper-build-$ver"
+  rm -rf "$work"; mkdir -p "$work"
+  cp -r "Shopkeeper Behavior Pack" "Shopkeeper Resource Pack" "$work/"
+  cp "build/typeids/typeIds-$ver.js" \
+    "$work/Shopkeeper Behavior Pack/scripts/extensions/typeIds.js"
+  ( cd "$work" && zip -r -q "/tmp/shopkeeper-$ver.mcaddon" \
+      "Shopkeeper Behavior Pack" "Shopkeeper Resource Pack" \
+      -x "*.DS_Store" "*/node_modules/*" )
+  mv "/tmp/shopkeeper-$ver.mcaddon" "Shopkeeper-Bedrock-$ver.mcaddon"
+  unzip -t "Shopkeeper-Bedrock-$ver.mcaddon" | tail -1
+}
+build_self 1.26.60
+build_self 1.26.70
 ```
 
-> Lưu ý: `--depth 50` đủ để fetch 3 commit trên; nếu repo sâu hơn hãy dùng `git clone` thường. Có thể tăng depth nếu cần.
+> Lưu ý: `--depth 50` đủ để fetch 3 commit trên; nếu repo sâu hơn hãy dùng `git clone` thường. Với bản 26.60/26.70 không cần clone — typeIds đã có trong `build/typeids/`.
 
 Kiểm tra nhanh sau khi build:
 
