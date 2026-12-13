@@ -27,7 +27,7 @@ const DP_LAST_POS = "shopkeeper:balo:lastPos";
 // One small receipt per entity; lookup only IDs referenced by this player/items.
 // Keep confirmed receipts: transferred/offline items may return arbitrarily late.
 const DP_DELETION_PREFIX = "shopkeeper:balo:deleted:";
-const TA_PREFIX = "balo_ta_";
+const TA_PREFIX = "shopkeeper:balo_ta_";
 
 const FOLLOW_INTERVAL = 0;
 const FRONT_DISTANCE = 1.8;
@@ -383,13 +383,23 @@ function needsMove(player, entity) {
 
 function addTickingArea(dimensionId, location, playerId) {
 	try {
-		const dimension = mc.world.getDimension(dimensionId);
-		const x = Math.floor(location.x);
-		const y = Math.floor(location.y);
-		const z = Math.floor(location.z);
-		const command = `tickingarea add ${x} ${y} ${z} ${x} ${y} ${z} ${tickingAreaName(playerId)} true`;
-		const result = dimension.runCommand(command);
-		return (result?.successCount ?? 0) > 0;
+		const manager = mc.world.tickingAreaManager;
+		const name = tickingAreaName(playerId);
+		if (manager.hasTickingArea(name)) return true;
+		const from = {
+			x: Math.floor(location.x),
+			y: Math.floor(location.y),
+			z: Math.floor(location.z)
+		};
+		// createTickingArea trả Promise; gọi fire-and-forget, log lỗi nếu có.
+		Promise.resolve(manager.createTickingArea(name, {
+			dimension: mc.world.getDimension(dimensionId),
+			from,
+			to: from
+		})).catch((error) => {
+			log.err("entity", error, { action: "balo.tickingarea.add", player: playerId });
+		});
+		return true;
 	} catch (error) {
 		log.err("entity", error, { action: "balo.tickingarea.add", player: playerId });
 		return false;
@@ -397,12 +407,10 @@ function addTickingArea(dimensionId, location, playerId) {
 }
 
 function removeTickingAreas(playerId) {
-	for (const dimensionId of DIMENSIONS) {
-		try {
-			mc.world.getDimension(dimensionId).runCommand(`tickingarea remove ${tickingAreaName(playerId)}`);
-		} catch (_) {
-			// Không có tickingarea trong dimension này -> bỏ qua.
-		}
+	try {
+		mc.world.tickingAreaManager.removeTickingArea(tickingAreaName(playerId));
+	} catch (_) {
+		// Không có tickingarea của player này -> bỏ qua.
 	}
 }
 

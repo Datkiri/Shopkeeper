@@ -216,6 +216,70 @@ export function sweepExpiredShulkerCache(maxAgeMs = MAX_CACHE_AGE_MS) {
     return cleaned;
 }
 
+// --- Structure API helpers: snapshot/khôi phục block tạm không dùng lệnh ---
+const STRUCT_ID_PREFIX = "shk:ws_";
+
+function structureId(tag, id) {
+	return `${STRUCT_ID_PREFIX}${tag}_${id}_${Date.now()}`;
+}
+
+function snapshotBlocks(dim, identifier, from, to) {
+	try {
+		const structure = mc.world.structureManager.createFromWorld(
+			identifier,
+			dim,
+			from,
+			to,
+			{ includeBlocks: true, includeEntities: false, saveMode: mc.StructureSaveMode.Memory }
+		);
+		return { identifier, structure, from };
+	} catch (e) {
+		log.err("cache", e, { action: "shulker.snapshot", identifier });
+		return null;
+	}
+}
+
+function deleteSnapshot(snapshot) {
+	if (!snapshot || !snapshot.identifier) return;
+	try { mc.world.structureManager.delete(snapshot.identifier); } catch (_) {}
+}
+
+function snapshotPermutation(snapshot, position) {
+	if (!snapshot || !snapshot.structure || !snapshot.structure.isValid) return null;
+	try {
+		return snapshot.structure.getBlockPermutation({
+			x: position.x - snapshot.from.x,
+			y: position.y - snapshot.from.y,
+			z: position.z - snapshot.from.z
+		});
+	} catch (_) { return null; }
+}
+
+// "Vân tay" của block tạm, chụp NGAY lúc đặt để nhận diện về sau.
+function fingerprintOf(block) {
+	if (!block) return null;
+	const perm = block.permutation;
+	return {
+		typeId: perm?.type?.id || block.typeId,
+		states: typeof perm?.getAllStates === "function" ? perm.getAllStates() : {}
+	};
+}
+
+function fingerprintMatches(block, fingerprint) {
+	if (!block || !fingerprint) return false;
+	const perm = block.permutation;
+	if ((perm?.type?.id || block.typeId) !== fingerprint.typeId) return false;
+	const states = typeof perm?.getAllStates === "function" ? perm.getAllStates() : {};
+	const expectedStates = fingerprint.states || {};
+	const ka = Object.keys(states).sort();
+	const kb = Object.keys(expectedStates).sort();
+	if (ka.length !== kb.length) return false;
+	for (let i = 0; i < ka.length; i++) {
+		if (ka[i] !== kb[i] || states[ka[i]] !== expectedStates[ka[i]]) return false;
+	}
+	return true;
+}
+
 export function saveBundleCache() {}
 export function loadBundleCache() { return null; }
 export function deleteBundleCache() {}
@@ -245,29 +309,59 @@ export function readShulker(item, player, storageName, slot) {
                 return;
             }
 
+            // Snapshot vùng workspace TRƯỚC khi đặt block tạm — lưu block gốc (air).
+            const from = { x: pos.x, y: pos.y, z: pos.z };
+            const to = { x: redstonePos.x, y: shulkerPos.y, z: pos.z };
+            let originalSnapshot = null;
+            try {
+                originalSnapshot = snapshotBlocks(dim, structureId("orig", id), from, to);
+            } catch (_) { /* snapshot thất bại -> cleanup rơi về setType(air) */ }
+
             const placed = [];
             const cleanup = () => {
-                for (const entry of placed) {
-                    try {
-                        const block = dim.getBlock(entry.position);
-                        const matches = entry.type === "shulker"
-                            ? typeof block?.typeId === "string" && block.typeId.includes("shulker_box")
-                            : block?.typeId === entry.type;
-                        if (matches) dim.runCommand(`setblock ${entry.position.x} ${entry.position.y} ${entry.position.z} air`);
-                    } catch (error) {
-                        log.err("cache", error, { action: "shulker cleanup", storage: storageName, slot });
+                try {
+                    for (const entry of placed) {
+                        try {
+                            const block = dim.getBlock(entry.position);
+                            if (!block) continue;
+
+                            // Chỉ dọn khi block hiện tại vẫn khớp vân tay block ta đã đặt.
+                            // Nếu người chơi thay bằng block khác (kể cả cùng typeId nhưng
+                            // khác block state), vân tay không khớp -> bỏ qua, không xóa.
+                            if (!fingerprintMatches(block, entry.fingerprint)) continue;
+
+                            // Khôi phục đúng block gốc từ snapshot thay vì ép air.
+                            const originalPerm = originalSnapshot
+                                ? snapshotPermutation(originalSnapshot, entry.position)
+                                : null;
+                            if (originalPerm) block.setPermutation(originalPerm);
+                            else block.setType("minecraft:air");
+                        } catch (error) {
+                            log.err("cache", error, { action: "shulker cleanup", storage: storageName, slot });
+                        }
                     }
+                } finally {
+                    deleteSnapshot(originalSnapshot);
                 }
             };
-            const place = (position, command, type) => {
-                const result = dim.runCommand(command);
-                if ((result?.successCount ?? 0) <= 0) return false;
-                placed.push({ position, type });
-                return true;
+            const place = (position, permutation, type) => {
+                try {
+                    const block = dim.getBlock(position);
+                    // Kiểm tra air ngay trước khi ghi (API đồng bộ trong cùng tick).
+                    if (!block || !block.isAir) return false;
+                    block.setPermutation(permutation);
+                    placed.push({ position, type, fingerprint: fingerprintOf(block) });
+                    return true;
+                } catch (error) {
+                    log.err("cache", error, { action: "shulker place", storage: storageName, slot });
+                    return false;
+                }
             };
 
             try {
-                if (!place(dispenserPos, `setblock ${pos.x} ${pos.y} ${pos.z} dispenser ["facing_direction"=1] keep`, "minecraft:dispenser")) {
+                const dispenserPerm = mc.BlockPermutation.resolve("minecraft:dispenser", { "facing_direction": 1 });
+                if (!place(dispenserPos, dispenserPerm, "minecraft:dispenser")) {
+                    cleanup();
                     deleteShulkerCache(storageName, slot);
                     resolve([]);
                     return;
@@ -283,18 +377,22 @@ export function readShulker(item, player, storageName, slot) {
                 }
 
                 inv.container.setItem(0, item.clone());
-                if (!place(redstonePos, `setblock ${redstonePos.x} ${redstonePos.y} ${redstonePos.z} redstone_block keep`, "minecraft:redstone_block")) {
+                const redstonePerm = mc.BlockPermutation.resolve("minecraft:redstone_block");
+                if (!place(redstonePos, redstonePerm, "minecraft:redstone_block")) {
                     cleanup();
                     deleteShulkerCache(storageName, slot);
                     resolve([]);
                     return;
                 }
-                placed.push({ position: shulkerPos, type: "shulker" });
+                const shulkerEntry = { position: shulkerPos, type: "shulker", fingerprint: null };
+                placed.push(shulkerEntry);
 
                 mc.system.runTimeout(() => {
                     try {
                         const results = [];
                         const shulker = dim.getBlock(shulkerPos);
+                        // Shulker box do dispenser sinh ra sau 10 tick -> chụp vân tay tại đây.
+                        shulkerEntry.fingerprint = fingerprintOf(shulker);
                         const inv2 = shulker?.getComponent("minecraft:inventory");
 
                         if (inv2?.container) {
