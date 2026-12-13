@@ -106,12 +106,12 @@ function migrateBundleContentsOnce() {
 					if (live && live.typeId && live.typeId.includes("bundle")) {
 						Storage.set(null, nameKey, slot, live.clone());
 						migrated++;
-					} else {
-						// Không đọc được item sống -> đánh dấu contents rỗng để không quét lại.
+					} else if (storageSlotAccessible(nameKey, slot)) {
+						// Không đọc được item sống nhưng kho truy cập được -> đánh dấu contents rỗng.
 						rec.contents = [];
 					}
 				} catch (_) {
-					rec.contents = [];
+					if (storageSlotAccessible(nameKey, slot)) rec.contents = [];
 				}
 			}
 		}
@@ -204,6 +204,54 @@ function sendTitle(player, key, params = []) {
 			{ translate: key, with: params }
 		]
 	});
+}
+
+/**
+ * Storage status guards. Kho không truy cập được KHÔNG ĐƯỢC hiển thị như kho rỗng:
+ * nếu không có guard này, admin sẽ chọn item mới → Storage.set() → spawn entity
+ * thay thế → duplicate khi entity cũ load lại.
+ */
+const STORAGE_STATUS_TEXT = {
+	UNAVAILABLE: "Kho tạm thời không truy cập được (chunk có thể chưa load). Dữ liệu cũ vẫn được giữ; hãy đứng gần vị trí kho rồi mở lại, hoặc nhờ admin khôi phục.",
+	CONFLICT: "Phát hiện nhiều storage entity trùng tag với dữ liệu xung đột. Không có item nào bị di chuyển hay ghi đè; cần admin kiểm tra."
+};
+function storageStatusNotice(player, status, detail = {}) {
+	if (!player || (status !== "UNAVAILABLE" && status !== "CONFLICT")) return false;
+	const text = STORAGE_STATUS_TEXT[status] || STORAGE_STATUS_TEXT.UNAVAILABLE;
+	try {
+		player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { text: " §c" + text }] });
+	} catch (_) {}
+	log.w("flow", "storage status blocked UI", { shop: detail.shop, status, reason: detail.reason });
+	return true;
+}
+/** Đọc an toàn cho UI: trả null khi không phải FOUND/EMPTY. */
+function storageReadForUi(player, nameKey) {
+	const res = Storage.getAllDetailed(player, nameKey);
+	if (res.status === "UNAVAILABLE" || res.status === "CONFLICT") {
+		const detail = res.details?.find(d => d.status === res.status);
+		storageStatusNotice(player, res.status, { shop: nameKey, reason: detail?.reason });
+		return null;
+	}
+	return res.items;
+}
+/** Kiểm tra box chứa slot có đang truy cập được không (dùng cho migration an toàn). */
+function storageSlotAccessible(nameKey, slot) {
+	try {
+		const box = Math.floor(slot / Storage.MAX_SLOTS) + 1;
+		const r = Storage.resolve(nameKey, box, null);
+		return r.status === "FOUND" || r.status === "EMPTY";
+	} catch (_) { return false; }
+}
+/** Ghi an toàn cho UI: không spawn/ghi đè khi kho unavailable/conflict. */
+function storageWriteForUi(player, nameKey, slot, item) {
+	const res = Storage.setWithStatus(player, nameKey, slot, item);
+	if (!res.ok) {
+		storageStatusNotice(player, res.status, { shop: nameKey, reason: res.reason });
+		if (res.status !== "UNAVAILABLE" && res.status !== "CONFLICT" && res.status !== "FOUND") {
+			log.w("flow", "storage write failed", { shop: nameKey, slot, status: res.status, reason: res.reason });
+		}
+	}
+	return res;
 }
 
 /** RAM cache cho trade JSON — tránh đọc Dynamic Property mỗi lần */
@@ -1616,7 +1664,7 @@ function selectItemUi(player, shopId, link) {
 		if (!ch.tradeId) ch.tradeId = newTradeId();
 		if (!ch.offerPolicyId) ch.offerPolicyId = "default";
 		saveTradeRoot(shopId, data);
-		Storage.set(player, shopId, ch.storageOffset + 0, item.clone());
+		if (!storageWriteForUi(player, shopId, ch.storageOffset + 0, item.clone()).ok) return;
 		sendTitle(player, "shopkeeper.item.added");
 		// Delay the UI open (and any immediate getAll inside enhancedTradeUi) 
 		// to give the queued spawn + delayed write in Storage.set time to complete.
@@ -1678,7 +1726,9 @@ function storeImportedTrade(player, rootName, link, items, setSlot) {
 	}
 	if (!saveTradeRoot(rootName, root)) return;
 	const storageName = trade.storage ?? rootName;
-	for (let i = 0; i < 10; i++) Storage.set(player, storageName, offset + i, items[i]?.clone());
+	for (let i = 0; i < 10; i++) {
+		if (!storageWriteForUi(player, storageName, offset + i, items[i]?.clone()).ok) return;
+	}
 	sendTitle(player, "shopkeeper.trade.item.created");
 }
 
@@ -1782,7 +1832,11 @@ function beginTradeImport(player, rootName) {
 			const trade = (node.children || []).find(child => child.type === "item");
 			if (trade) {
 				const offset = trade.storageOffset || 0;
-				for (let i = 0; i < 10; i++) Storage.set(player, trade.storage ?? rootName, offset + i, items[i]?.clone());
+				let ok = true;
+				for (let i = 0; i < 10; i++) {
+					if (!storageWriteForUi(player, trade.storage ?? rootName, offset + i, items[i]?.clone()).ok) { ok = false; break; }
+				}
+				if (!ok) return;
 				trade.display_name = getItemDisplayName(items[0]);
 				if (saveTradeRoot(rootName, root)) sendTitle(player, "shopkeeper.sellitem.changed");
 			} else storeImportedTrade(player, rootName, "", items);
@@ -2082,7 +2136,7 @@ function createNewTradeItem(player, name, link) {
 			storageOffset: offset
 		});
 		saveTradeRoot(name, currentRoot);
-		Storage.set(player, name, offset + 0, item.clone());
+		if (!storageWriteForUi(player, name, offset + 0, item.clone()).ok) return;
 		sendTitle(player, "shopkeeper.trade.item.created");
 		// Delay folder re-render to allow Storage.set's queued write (for newly spawned entity) to take effect.
 		mc.system.run(() => {
@@ -2339,8 +2393,9 @@ function returnRefsToPlayer(player, refs) {
 		byStorage.get(r.storage).push(r.offset);
 	}
 	for (const [storageName, offsets] of byStorage) {
-		let all = [];
-		try { all = Storage.getAll(player, storageName) || []; } catch (_) { all = []; }
+		// Không được coi UNAVAILABLE/CONFLICT là rỗng rồi xoá ref của shop khác.
+		const all = storageReadForUi(player, storageName);
+		if (!all) continue;
 		for (const offset of offsets) {
 			for (let s = 0; s < 10; s++) {
 				const item = all[offset + s];
@@ -2464,6 +2519,16 @@ setFolderSetContext({
 	},
 	returnRefsToPlayer,
 	clearStorageRefs,
+	storageStatusForUi: (p, storageName) => {
+		const r = Storage.getAllDetailed(p, storageName);
+		if (r.status === "UNAVAILABLE" || r.status === "CONFLICT") {
+			const detail = r.details?.find(d => d.status === r.status);
+			storageStatusNotice(p, r.status, { shop: storageName, reason: detail?.reason });
+			return false;
+		}
+		return true;
+	},
+	storageWriteForUi,
 	deleteChoiceForm,
 	getDailySpecialNamespace,
 	openDailyOrderBoard,
@@ -2880,8 +2945,11 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 	const storageName = tradeNode.storage ?? rootName;
 	const offset = tradeNode.storageOffset || 0;
 	log.open("enhancedTradeUi", { player: player.name, rootName, storageName, offset, link });
-	const allItems = Storage.getAll(player, storageName);
-	log.ram("enhancedTradeUi getAll", { storageName, slots: allItems ? allItems.length : 0 });
+	// UNAVAILABLE/CONFLICT phải dừng ở đây. Không được rơi vào nhánh
+	// "admin chọn item mới" vì sẽ ghi đè vào entity thay thế.
+	const allItems = storageReadForUi(player, storageName);
+	if (!allItems) return;
+	log.ram("enhancedTradeUi getAll", { storageName, slots: allItems.length });
 	if (!allItems || !allItems[offset + 0]) {
 		if (player.hasTag("admin")) {
 			// For admin on item shop with no sell item set yet, show selection instead of error
@@ -2895,7 +2963,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 					sendTitle(player, "shopkeeper.item.invalid");
 					return;
 				}
-				Storage.set(player, storageName, offset + 0, item.clone());
+				if (!storageWriteForUi(player, storageName, offset + 0, item.clone()).ok) return;
 				// update display name on the node
 				// LƯU Ý: node có thể nằm SÂU trong cây (Thư mục Set lồng trong
 				// folder → link != ""). Tìm thẳng trong r.children chỉ đúng khi
@@ -3424,7 +3492,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 							enhancedTradeUi(player, rootName, tradeNode, link);
 							return;
 						}
-						Storage.set(player, storageName, offset + storageSlot, invItem);
+						if (!storageWriteForUi(player, storageName, offset + storageSlot, invItem).ok) return;
 						enhancedTradeUi(player, rootName, tradeNode, link);
 					});
 					return;
@@ -3487,7 +3555,8 @@ function setting(player, tradeNode, rootName, link) {
 		}
 		const storageName = node.storage ?? rootName;
 		const offset = node.storageOffset || 0;
-		const all = Storage.getAll(player, storageName) || [];
+		const all = storageReadForUi(player, storageName);
+		if (!all) return back();
 		const ingredients = [];
 		for (let slot = 1; slot <= 9; slot++) if (all[offset + slot]) ingredients.push({ slot, item: all[offset + slot] });
 		if (!ingredients.length) { sendTitle(player, "shopkeeper.value.invalid"); return back(); }
@@ -4082,7 +4151,8 @@ function removeIngredients(inventory, ingredients) {
 
 function removeIngredient(player, storageName, sellItem, inventory, rootName, tradeNode, link) {
 	const offset = tradeNode.storageOffset || 0;
-	const all = Storage.getAll(player, storageName);
+	const all = storageReadForUi(player, storageName);
+	if (!all) return;
 	const available = [];
 	for (let i = 1; i <= 9; i++) if (all[offset + i]) available.push({ slot: i, item: all[offset + i] });
 	if (available.length === 0) {
@@ -4106,7 +4176,7 @@ function removeIngredient(player, storageName, sellItem, inventory, rootName, tr
 		const idx = res.selection;
 		if (idx >= 0 && idx < available.length) {
 			const slot = available[idx].slot;
-			Storage.set(player, storageName, offset + slot, undefined);
+			if (!storageWriteForUi(player, storageName, offset + slot, undefined).ok) return;
 			sendTitle(player, "shopkeeper.ingredient.deleted");
 			enhancedTradeUi(player, rootName, tradeNode, link);
 		}
@@ -4126,7 +4196,7 @@ function changeSellItem(player, storageName, inventory, rootName, tradeNode, lin
 			enhancedTradeUi(player, rootName, tradeNode, link);
 			return;
 		}
-		Storage.set(player, storageName, offset + 0, item.clone());
+		if (!storageWriteForUi(player, storageName, offset + 0, item.clone()).ok) return;
 		sendTitle(player, "shopkeeper.sellitem.changed");
 		enhancedTradeUi(player, rootName, tradeNode, link);
 	});
@@ -4252,9 +4322,10 @@ async function migrateEntitiesCommand(player) {
 			if (node.type === "item" && typeof node.storage === "string" && node.storage.startsWith("trade_")) {
 				const oldStorage = node.storage;
 				const blockSize = 10;
-				const items = Storage.getAll(player, oldStorage);
+				const items = storageReadForUi(player, oldStorage);
 				const preview = Storage.getDisplayData(oldStorage) || {};
 				if (!Array.isArray(items)) {
+					// UNAVAILABLE/CONFLICT: không di chuyển dữ liệu đang không đọc được.
 					invalidSource = true;
 					return;
 				}
@@ -4575,6 +4646,39 @@ function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
 	});
 }
 
+/**
+ * Admin diagnostics/recovery cho persistent storage directory.
+ * Không tự resolve conflict, không spawn entity thay thế — chỉ thử lại khi
+ * player đã đứng gần vị trí đã ghi nhận (chunk gốc load).
+ */
+function storageDiagnosticsUi(player, onBack = () => shopManagerUi(player)) {
+	const report = Storage.getDirectoryReport();
+	const problems = report.filter(r => r.status !== "FOUND" || r.conflicts > 0);
+	const lines = [{ text: `Tracked boxes: ${report.length} | issues: ${problems.length}\n` }];
+	if (!report.length) lines.push({ text: "No directory entry recorded yet.\n" });
+	for (const r of report.slice(0, 12)) {
+		const loc = r.location ? ` (${Math.floor(r.location.x)},${Math.floor(r.location.y)},${Math.floor(r.location.z)})` : "";
+		lines.push({ text: `${r.nameKey}#${r.box}: ${r.status}${r.reason ? " - " + r.reason : ""}${loc}\n` });
+	}
+	const form = new ActionFormData().title("Storage diagnostics").body({ rawtext: lines });
+	const pickable = problems.slice(0, 12);
+	for (const p of pickable) form.button(`Recover ${p.nameKey}#${p.box} (${p.status})`);
+	form.button("Back");
+	_guardForm(form.show(player).then(res => {
+		if (!isPlayerValid(player)) return;
+		if (res.canceled || res.selection === pickable.length) return onBack();
+		const target = pickable[res.selection];
+		if (!target) return onBack();
+		const result = Storage.recover(target.nameKey, target.box, player);
+		const loc = result.location ? ` | go to (${Math.floor(result.location.x)}, ${Math.floor(result.location.y)}, ${Math.floor(result.location.z)})` : "";
+		player.sendMessage({ rawtext: [
+			{ translate: "shopkeeper.prefix" },
+			{ text: result.ok ? " §aStorage recovered." : ` §cRecovery failed: ${result.reason || result.status}${loc}` }
+		] });
+		mc.system.run(() => storageDiagnosticsUi(player, onBack));
+	}), "storageDiagnosticsUi");
+}
+
 function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(player)) {
 	const shops = getAllShops().filter(shop => `${shop.name} ${shop.displayName}`.toLowerCase().includes(query.toLowerCase()));
 	page = Math.max(0, Math.min(page, Math.max(0, Math.ceil(shops.length / 28) - 1)));
@@ -4614,6 +4718,7 @@ function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(p
 		form.button(46, { translate: "shopkeeper.mailbox.admin_title" }, undefined, "minecraft:ender_chest", 1);
 		form.button(49, { translate: "shopkeeper.policy.library" }, { rawtext: [{ translate: "shopkeeper.policy.library.hint" }] }, "minecraft:book", 1);
 		form.button(51, { translate: "shopkeeper.manager.storage.cleanup" }, { translate: "shopkeeper.manager.storage.cleanup.hint" }, "minecraft:hopper", 1);
+		form.button(53, { text: "Storage diagnostics" }, { text: "Inspect/recover inaccessible storages (admin)" }, "minecraft:compass", 1);
 	}
 
 	mc.system.run(() => {
@@ -4643,6 +4748,9 @@ function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(p
 				player.sendMessage({ rawtext: [{ translate: "shopkeeper.storage.cleaned", with: [String(removed)] }] });
 				return;
 			}
+			if (sel === 53 && player.hasTag("admin")) {
+				return storageDiagnosticsUi(player, () => shopManagerUi(player, page, query, onBack));
+			}
 			// Reverse slot -> shop index
 			let clickedIndex = -1;
 			const r = Math.floor(sel / 9);
@@ -4661,7 +4769,8 @@ function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(p
 
 function openStoragePage(player, storageName, page, searchKey, onBack = () => shopManagerUi(player)) {
 	log.open("openStoragePage", { player: player.name, storageName, page, searchKey });
-	const all = Storage.getAll(player, storageName);
+	const all = storageReadForUi(player, storageName);
+	if (!all) return;
 	const contentSlots = [];
 	for (let row = 1; row <= 4; row++) {
 		for (let col = 1; col <= 7; col++) {
@@ -4766,7 +4875,7 @@ function openStoragePage(player, storageName, page, searchKey, onBack = () => sh
 				sendTitle(player, "shopkeeper.inventory.full");
 				return;
 			}
-			Storage.set(player, storageName, data.slot, undefined);
+			if (!storageWriteForUi(player, storageName, data.slot, undefined).ok) return;
 			// For item-type (Vật phẩm) shops, after taking item to inventory, reopen the craft UI instead of storage list
 	// to keep separation from thư mục (folder) type.
 			const rootCheck = loadTradeRoot(storageName);

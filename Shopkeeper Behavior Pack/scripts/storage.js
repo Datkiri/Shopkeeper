@@ -32,12 +32,34 @@ class ItemStorage {
 		this.HIDDEN_Y = 50;
 		this.DP_PREFIX = "db:shop:";
 		this.DP_PART_PREFIX = "db:shop-part:";
+		// Persistent entity directory. Tách prefix riêng để sweep của DP shop
+		// (db:shop-part:*) KHÔNG bao giờ đụng vào metadata này.
+		this.DP_DIR_PREFIX = "db:storage-dir:";
+		this.DIR_VERSION = 1;
+		// Trạng thái kho được phân biệt rõ, không gộp hết thành mảng rỗng.
+		this.STATUS = Object.freeze({
+			FOUND: "FOUND",
+			EMPTY: "EMPTY",
+			UNAVAILABLE: "UNAVAILABLE",
+			CONFLICT: "CONFLICT",
+		});
+		// Bán kính cho phép admin thử recovery: cần player ở gần vị trí đã ghi nhận.
+		this.RECOVERY_RADIUS = 160;
 		// 8,000 UTF-16 units stay below Bedrock's 32,767-byte UTF-8 string limit.
 		this.DP_CHUNK_CHARS = 8000;
 		this._dpGeneration = 0;
 		this._flushFailures = new Map();
 		/** @type {Map<string,{dimId:string,entityId:string}>} Cache entity reference: key="nameKey#box" -> {dimId, entityId}. Tránh getEntities 3 dimension. */
 		this._entityCache = new Map();
+		/**
+		 * @type {Map<string,object>} RAM mirror của persistent directory.
+		 * Chỉ là cache đọc; nguồn sự thật vẫn là DP `db:storage-dir:<nameKey>`.
+		 * Khác _entityCache: cache này sống sót qua chunk unload/world restart
+		 * vì được重建 từ DP, không phải từ entity handle.
+		 */
+		this._directoryCache = new Map();
+		/** Log conflict bounded — phục vụ cảnh báo admin, không tự resolve. */
+		this._conflictLog = [];
 		/** @type {Map<string,object>} RAM cache: key="db:shop:<nameKey>" -> JSON.parse(DP). UI đọc từ đây, 0 entity lookup. */
 		this._ramCache = new Map();
 		/**
@@ -106,6 +128,9 @@ class ItemStorage {
 			ms: Date.now() - t0,
 		});
 		this._dpSweepOrphansFromIds(ids, 16);
+		// Migration world cũ: ghi nhận entity storage vào directory bền vững.
+		// Directory prefix khác với DP_PREFIX nên không bị sweep ở trên đụng tới.
+		this._scheduleDirectoryMigration([...this._ramCache.keys()].map(k => k.slice(this.DP_PREFIX.length)));
 		if (this._orphanSweepHandle === null && typeof mc.system?.runInterval === "function") {
 			this._orphanSweepHandle = mc.system.runInterval(() => {
 				try {
@@ -133,16 +158,23 @@ class ItemStorage {
 	// ====================== DP CACHE LAYER ======================
 	_dpKey(nameKey) { return this.DP_PREFIX + nameKey; }
 	_dpPartPrefix(nameKey) { return this.DP_PART_PREFIX + encodeURIComponent(nameKey) + ":"; }
+	_dirKey(nameKey) { return this.DP_DIR_PREFIX + encodeURIComponent(nameKey); }
+	_dirPartPrefix(nameKey) { return this.DP_DIR_PREFIX + "part:" + encodeURIComponent(nameKey) + ":"; }
 
 	_readStoredDp(nameKey) {
-		const raw = mc.world.getDynamicProperty(this._dpKey(nameKey));
+		return this._readStoredDpByKey(this._dpKey(nameKey), this._dpPartPrefix(nameKey));
+	}
+
+	/** Đọc DP theo key/prefix tuỳ ý — dùng chung cho storage DP và directory DP. */
+	_readStoredDpByKey(key, partPrefix) {
+		const raw = mc.world.getDynamicProperty(key);
 		if (!raw) return null;
 		const header = JSON.parse(raw);
 		if (header?.v !== 3) return header;
 		if (!Number.isInteger(header.parts) || header.parts <= 0 || typeof header.generation !== "string") {
 			throw new Error("Invalid segmented storage index");
 		}
-		const prefix = this._dpPartPrefix(nameKey) + header.generation + ":";
+		const prefix = partPrefix + header.generation + ":";
 		const parts = [];
 		for (let i = 0; i < header.parts; i++) {
 			const part = mc.world.getDynamicProperty(prefix + i);
@@ -155,16 +187,21 @@ class ItemStorage {
 	}
 
 	_writeStoredDp(nameKey, obj) {
-		const key = this._dpKey(nameKey);
+		this._writeStoredDpByKey(this._dpKey(nameKey), this._dpPartPrefix(nameKey), obj);
+	}
+
+	/** Ghi DP theo key/prefix tuỳ ý (segmented khi vượt ngưỡng UTF-16). */
+	_writeStoredDpByKey(key, partPrefix, obj) {
 		const oldRaw = mc.world.getDynamicProperty(key);
-		const old = oldRaw ? JSON.parse(oldRaw) : null;
+		let old = null;
+		try { old = oldRaw ? JSON.parse(oldRaw) : null; } catch (_) {}
 		const json = JSON.stringify(obj);
 		const written = [];
 		try {
 			if (json.length <= this.DP_CHUNK_CHARS) mc.world.setDynamicProperty(key, json);
 			else {
 				const generation = Date.now().toString(36) + "_" + (++this._dpGeneration);
-				const prefix = this._dpPartPrefix(nameKey) + generation + ":";
+				const prefix = partPrefix + generation + ":";
 				for (let start = 0; start < json.length;) {
 					let end = Math.min(start + this.DP_CHUNK_CHARS, json.length);
 					const last = json.charCodeAt(end - 1);
@@ -182,7 +219,7 @@ class ItemStorage {
 			throw error;
 		}
 		if (old?.v === 3 && Number.isInteger(old.parts) && typeof old.generation === "string") {
-			const prefix = this._dpPartPrefix(nameKey) + old.generation + ":";
+			const prefix = partPrefix + old.generation + ":";
 			for (let i = 0; i < old.parts; i++) {
 				try { mc.world.setDynamicProperty(prefix + i, undefined); } catch (_) {}
 			}
@@ -296,6 +333,226 @@ class ItemStorage {
 		} catch (e) {
 			log.err("disk", e, { action: "_dpDelete", shop: nameKey });
 		}
+	}
+
+	// ====================== PERSISTENT ENTITY DIRECTORY ======================
+	/**
+	 * Directory là nguồn bằng chứng bền vững: "có kho tại box này" không phụ
+	 * thuộc vào việc entity đang nằm trong chunk load hay không. Đọc/writer dùng
+	 * chung cơ chế segmented DP với shop DP nhưng prefix RIÊNG, nên không làm
+	 * hỏng _dpGeneration / _dpSweepOrphans của dữ liệu cũ.
+	 *
+	 * Shape: { v:1, entries:{ "<box>": { box, dimensionId, entityId,
+	 *          location:{x,y,z}, primary, legacyUnresolved?, ts } },
+	 *          conflicts:{ "<box>": [ { entityId, typeId, ... } ] } }
+	 */
+	_readDirectory(nameKey) {
+		if (!nameKey) return null;
+		if (this._directoryCache.has(nameKey)) return this._directoryCache.get(nameKey);
+		let dir = null;
+		try {
+			const obj = this._readStoredDpByKey(this._dirKey(nameKey), this._dirPartPrefix(nameKey));
+			if (obj && typeof obj === "object" && obj.entries && typeof obj.entries === "object") {
+				dir = {
+					v: this.DIR_VERSION,
+					entries: obj.entries,
+					conflicts: (obj.conflicts && typeof obj.conflicts === "object") ? obj.conflicts : {},
+					ts: obj.ts || Date.now(),
+				};
+				this._directoryCache.set(nameKey, dir);
+			}
+		} catch (e) {
+			log.err("disk", e, { action: "_readDirectory", shop: nameKey });
+		}
+		return dir;
+	}
+
+	_writeDirectory(nameKey, dir) {
+		if (!nameKey || !dir) return false;
+		const clean = {
+			v: this.DIR_VERSION,
+			entries: (dir.entries && typeof dir.entries === "object") ? dir.entries : {},
+			conflicts: (dir.conflicts && typeof dir.conflicts === "object") ? dir.conflicts : {},
+			ts: Date.now(),
+		};
+		try {
+			this._writeStoredDpByKey(this._dirKey(nameKey), this._dirPartPrefix(nameKey), clean);
+			this._directoryCache.set(nameKey, clean);
+			log.disk("directory write", { shop: nameKey, boxes: Object.keys(clean.entries).length });
+			return true;
+		} catch (e) {
+			log.err("disk", e, { action: "_writeDirectory", shop: nameKey });
+			return false;
+		}
+	}
+
+	_deleteDirectory(nameKey) {
+		if (!nameKey) return;
+		this._directoryCache.delete(nameKey);
+		try {
+			const rootKey = this._dirKey(nameKey);
+			const raw = mc.world.getDynamicProperty(rootKey);
+			let header = null;
+			try { header = raw ? JSON.parse(raw) : null; } catch (_) {}
+			if (header?.v === 3 && Number.isInteger(header.parts) && typeof header.generation === "string") {
+				const prefix = this._dirPartPrefix(nameKey) + header.generation + ":";
+				for (let i = 0; i < header.parts; i++) {
+					try { mc.world.setDynamicProperty(prefix + i, undefined); } catch (_) {}
+				}
+			}
+			mc.world.setDynamicProperty(rootKey, undefined);
+			log.disk("directory delete", { shop: nameKey });
+		} catch (e) {
+			log.err("disk", e, { action: "_deleteDirectory", shop: nameKey });
+		}
+	}
+
+	/** Đảm bảo có directory object để sửa (không ghi DP cho đến khi _writeDirectory). */
+	_getOrInitDirectory(nameKey) {
+		return this._readDirectory(nameKey) || { v: this.DIR_VERSION, entries: {}, conflicts: {} };
+	}
+
+	/** Cập nhật entry cho một entity đã truy cập được. Chỉ ghi DP khi có thay đổi thật. */
+	_syncDirectoryFromEntity(nameKey, box, entity, dimId, { primary = false } = {}) {
+		if (!nameKey || !entity) return;
+		const dir = this._getOrInitDirectory(nameKey);
+		const key = String(box);
+		let loc = null;
+		try {
+			if (entity.location) loc = { x: entity.location.x, y: entity.location.y, z: entity.location.z };
+		} catch (_) {}
+		const old = dir.entries[key] || {};
+		const entityId = (typeof entity.id === "string") ? entity.id : null;
+		const sameLoc = !!old.location && !!loc &&
+			Math.floor(old.location.x) === Math.floor(loc.x) &&
+			Math.floor(old.location.y) === Math.floor(loc.y) &&
+			Math.floor(old.location.z) === Math.floor(loc.z);
+		const changed = old.entityId !== entityId || old.dimensionId !== dimId ||
+			(!sameLoc && !!loc) || old.legacyUnresolved === true || (primary && old.primary !== true);
+		const entry = {
+			box,
+			dimensionId: dimId || old.dimensionId || null,
+			entityId: entityId || old.entityId || null,
+			location: loc || old.location || null,
+			primary: old.primary === true || primary === true,
+			ts: Date.now(),
+		};
+		// Dữ liệu xung đột đã được ghi nhận thì giữ lại cho admin, không tự xoá.
+		if (dir.conflicts && dir.conflicts[key]) entry.conflictCount = dir.conflicts[key].length;
+		dir.entries[key] = entry;
+		if (changed) this._writeDirectory(nameKey, dir);
+	}
+
+	/** Ghi cờ "legacy unresolved": DP có item nhưng không tìm thấy entity. */
+	_markLegacyUnresolved(nameKey, box, detail = {}) {
+		const dir = this._getOrInitDirectory(nameKey);
+		const key = String(box);
+		if (!dir.entries[key]) {
+			dir.entries[key] = {
+				box,
+				dimensionId: detail.dimensionId || null,
+				entityId: detail.entityId || null,
+				location: detail.location || null,
+				primary: true,
+				legacyUnresolved: true,
+				reason: detail.reason || "legacy-no-entity",
+				ts: Date.now(),
+			};
+			this._writeDirectory(nameKey, dir);
+		}
+	}
+
+	/** Ghi log conflict có cấu trúc (giới hạn để không phình RAM). */
+	_logConflict(nameKey, box, detail) {
+		const entry = { ts: Date.now(), shop: nameKey, box, ...detail };
+		this._conflictLog.push(entry);
+		if (this._conflictLog.length > 200) this._conflictLog.shift();
+		const dir = this._getOrInitDirectory(nameKey);
+		const key = String(box);
+		if (!Array.isArray(dir.conflicts[key])) dir.conflicts[key] = [];
+		if (!dir.conflicts[key].some(c => c.entityId === detail.entityId && c.typeId === detail.typeId)) {
+			dir.conflicts[key].push({ entityId: detail.entityId, typeId: detail.typeId, slot: detail.slot, ts: entry.ts });
+			if (dir.conflicts[key].length > 32) dir.conflicts[key].shift();
+			this._writeDirectory(nameKey, dir);
+		}
+		log.w("entity", "storage conflict", entry);
+	}
+
+	/** Bỏ entry/conflict trỏ tới entity vừa bị xoá. Không đụng entry của shop khác. */
+	_removeDirectoryEntryForEntity(entity) {
+		if (!entity) return;
+		let tags = [];
+		try { tags = (typeof entity.getTags === "function") ? entity.getTags() : []; } catch (_) {}
+		let id = null;
+		try { id = entity.id; } catch (_) {}
+		for (const t of tags) {
+			const m = (typeof t === "string") ? t.match(new RegExp("^" + this.baseNamespace + ":(.+)#(\\d+)$")) : null;
+			if (!m) continue;
+			const nameKey = m[1], box = m[2];
+			const dir = this._readDirectory(nameKey);
+			if (!dir || !dir.entries[box]) continue;
+			let changed = false;
+			if (dir.entries[box].entityId && dir.entries[box].entityId === id) {
+				delete dir.entries[box];
+				changed = true;
+			}
+			if (Array.isArray(dir.conflicts[box])) {
+				const before = dir.conflicts[box].length;
+				dir.conflicts[box] = dir.conflicts[box].filter(c => c.entityId !== id);
+				if (dir.conflicts[box].length === 0) delete dir.conflicts[box];
+				if (dir.conflicts[box]?.length !== before) changed = true;
+			}
+			if (changed) this._writeDirectory(nameKey, dir);
+		}
+	}
+
+	/** DP display data có bằng chứng item thuộc box này không? (legacy migration) */
+	_boxHasDpData(nameKey, box) {
+		try {
+			const data = this.getDisplayData(nameKey) || {};
+			const start = (box - 1) * this.MAX_SLOTS;
+			const end = start + this.MAX_SLOTS;
+			for (const k of Object.keys(data)) {
+				if (!/^\d+$/.test(k)) continue;
+				const slot = Number(k);
+				if (slot >= start && slot < end && data[k]) return true;
+			}
+		} catch (_) {}
+		return false;
+	}
+
+	/** Migration world cũ: ghi nhận entity/legacy-unresolved theo từng shop. */
+	_migrateDirectoryForShop(nameKey) {
+		if (!nameKey) return;
+		const boxes = new Set([1]);
+		try {
+			const data = this.getDisplayData(nameKey) || {};
+			for (const k of Object.keys(data)) {
+				if (!/^\d+$/.test(k) || !data[k]) continue;
+				const slot = Number(k);
+				if (slot >= 0 && slot < this.MAX_SLOTS * 10) boxes.add(Math.floor(slot / this.MAX_SLOTS) + 1);
+			}
+		} catch (_) {}
+		for (const box of boxes) {
+			try { this.resolve(nameKey, box, null); } catch (e) {
+				log.err("entity", e, { action: "_migrateDirectoryForShop", shop: nameKey, box });
+			}
+		}
+	}
+
+	/** Chạy migration directory theo lô nhỏ để không nghẽn tick khi vào world. */
+	_scheduleDirectoryMigration(nameKeys = []) {
+		const list = [...new Set(nameKeys.filter(k => typeof k === "string" && k.length > 0))];
+		if (!list.length || typeof mc.system?.run !== "function") return;
+		let cursor = 0;
+		const step = () => {
+			for (let n = 0; n < 4 && cursor < list.length; n++, cursor++) {
+				this._migrateDirectoryForShop(list[cursor]);
+			}
+			if (cursor < list.length) mc.system.run(step);
+			else log.i("mig", "storage directory migration done", { shops: list.length });
+		};
+		mc.system.run(step);
 	}
 
 	/**
@@ -811,63 +1068,54 @@ class ItemStorage {
 		return out;
 	}
 
-	_getOrCreateEntity(nameKey, boxIndex = 1, player = null) {
-		const cacheKey = nameKey + "#" + boxIndex;
-		const cached = this._entityCache.get(cacheKey);
-		if (cached) {
-			try {
-				const d = mc.world.getDimension(cached.dimId);
-				if (d) {
-					const entity = this._getEntityById(d, cached.entityId, cached.dimId);
-					if (entity) {
-						return entity;
-					}
-				}
-			} catch (e) {}
-			this._entityCache.delete(cacheKey);
-		}
-
+	/**
+	 * Tạo entity MỚI. CHỈ được gọi khi resolve() xác nhận status === EMPTY
+	 * (hoặc admin recovery có chủ đích qua recover()).
+	 * Directory được ghi NGAY SAU KHI spawn thành công — không phải trước.
+	 */
+	_spawnEntity(nameKey, boxIndex = 1, player = null) {
 		const tag = this.baseNamespace + ":" + nameKey + "#" + boxIndex;
 		let dim = (player && player.dimension) ? player.dimension : mc.world.getDimension("overworld");
-
-		let existing = [];
-		const dimensions = this._getDimensions();
-		for (const dName of dimensions) {
-			try {
-				const d = mc.world.getDimension(dName);
-				if (!d) continue;
-				existing = d.getEntities({ type: this.ENTITY_TYPE, tags: [tag] });
-				if (existing && existing.length > 0) { dim = d; break; }
-			} catch (e) {}
-		}
-
-		if (existing.length > 0) {
-			const e = existing[0];
-			if (e && typeof e.id === "string") {
-				this._entityCache.set(cacheKey, { dimId: dim.id, entityId: e.id });
-				this._boundEntityCache();
-			}
-			log.entity("getOrCreate: reused", { shop: nameKey, box: boxIndex, dim: dim.id, entityId: e && e.id });
-			return e;
-		}
-
 		let loc;
 		if (player && player.location) {
 			const p = player.location;
 			loc = { x: Math.floor(p.x) + 2, y: Math.floor(p.y) + 8, z: Math.floor(p.z) + 2 };
-			log.entity("getOrCreate: loc near player", { shop: nameKey, box: boxIndex, loc });
+			log.entity("spawn: loc near player", { shop: nameKey, box: boxIndex, loc });
 		} else {
 			loc = this._getHiddenLocation(nameKey, boxIndex);
-			log.entity("getOrCreate: loc hidden", { shop: nameKey, box: boxIndex, loc });
+			log.entity("spawn: loc hidden", { shop: nameKey, box: boxIndex, loc });
 		}
 
-		const entity = dim.spawnEntity(this.ENTITY_TYPE, loc);
-		entity.addTag(tag);
-		entity.addTag("shopstorage");
+		let entity = null;
+		try { entity = dim.spawnEntity(this.ENTITY_TYPE, loc); } catch (e) {
+			log.err("entity", e, { action: "spawnEntity", shop: nameKey, box: boxIndex });
+			return null;
+		}
+		if (!entity || typeof entity.id !== "string") return null;
+		try {
+			entity.addTag(tag);
+			entity.addTag("shopstorage");
+			entity.nameTag = `§8[Shop §7${nameKey}#${boxIndex}§8]`;
+		} catch (e) {
+			log.err("entity", e, { action: "spawnEntity.tagging", shop: nameKey, box: boxIndex });
+		}
 		this._clearEntityCache(nameKey, boxIndex);
-		entity.nameTag = `§8[Shop §7${nameKey}#${boxIndex}§8]`;
-		log.entity("getOrCreate: SPAWNED", { shop: nameKey, box: boxIndex, dim: dim.id, entityId: entity.id, loc });
+		this._entityCache.set(nameKey + "#" + boxIndex, { dimId: dim.id, entityId: entity.id });
+		this._boundEntityCache();
+		// Ghi directory SAU khi entity tồn tại thật. Nếu ghi trước rồi spawn fail,
+		// world sẽ bị kẹt UNAVAILABLE vĩnh viễn.
+		this._syncDirectoryFromEntity(nameKey, boxIndex, entity, dim.id, { primary: true });
+		log.entity("spawn: SPAWNED + directory", { shop: nameKey, box: boxIndex, dim: dim.id, entityId: entity.id, loc });
 		return entity;
+	}
+
+	/** Wrapper tương thích: trả entity hoặc null. KHÔNG còn spawn ngầm. */
+	_getOrCreateEntity(nameKey, boxIndex = 1, player = null) {
+		const r = this.resolve(nameKey, boxIndex, player);
+		if (r.status === this.STATUS.FOUND) return r.entity;
+		// UNAVAILABLE / CONFLICT: tuyệt đối không spawn thay thế.
+		if (r.status !== this.STATUS.EMPTY) return null;
+		return this._spawnEntity(nameKey, boxIndex, player);
 	}
 
 	/**
@@ -890,12 +1138,20 @@ class ItemStorage {
 	 *
 	 * @returns {Entity|null}
 	 */
-	_getEntityById(dim, entityId, dimId) {
+	_getEntityById(dim, entityId, dimId, requiredTag = null) {
 		if (!entityId) return null;
+		const accepts = (e) => {
+			if (!e || e.isValid === false) return false;
+			if (!requiredTag) return true;
+			try {
+				if (typeof e.getTags === "function") return e.getTags().includes(requiredTag);
+				if (typeof e.hasTag === "function") return e.hasTag(requiredTag);
+			} catch (_) { return false; }
+			return false;
+		};
 		try {
 			const e = mc.world.getEntity(entityId);
-			if (e && e.isValid) return e;
-			return null;
+			if (accepts(e)) return e;
 		} catch (_) {
 			// id không hợp lệ hoặc entity không tồn tại → rơi xuống fallback quét.
 		}
@@ -906,61 +1162,155 @@ class ItemStorage {
 			if (!list || list.length === 0) return null;
 			for (const e of list) {
 				try {
-					if (e && e.id === entityId) return e;
+					if (e && e.id === entityId && accepts(e)) return e;
 				} catch (_) {}
 			}
 		} catch (_) {}
 		return null;
 	}
 
-	_findExistingEntity(nameKey, boxIndex = 1) {
-		const cacheKey = nameKey + "#" + boxIndex;
+	/** Quét cả 3 dimension theo tag chính xác. entityId KHÔNG phải là cơ chế duy nhất. */
+	_scanTag(nameKey, boxIndex) {
+		const tag = this.baseNamespace + ":" + nameKey + "#" + boxIndex;
+		const found = [];
+		for (const dName of this._getDimensions()) {
+			let d = null;
+			try { d = mc.world.getDimension(dName); } catch (e) {
+				log.err("entity", e, { action: "scanTag.getDimension", dim: dName });
+				continue;
+			}
+			if (!d || typeof d.getEntities !== "function") continue;
+			let list = [];
+			try { list = d.getEntities({ type: this.ENTITY_TYPE, tags: [tag] }) || []; } catch (e) {
+				log.err("entity", e, { action: "scanTag.getEntities", dim: dName });
+				continue;
+			}
+			for (const e of list) {
+				try {
+					const tags = (typeof e.getTags === "function") ? e.getTags() : [];
+					if (!tags.includes(tag)) continue; // tránh khớp substring/nhầm shop khác
+					found.push({ entity: e, dimId: d.id || dName });
+				} catch (_) {}
+			}
+		}
+		return found;
+	}
+
+	/**
+	 * Phân biệt trạng thái kho. Đây là API mới, call site UI phải dùng thay vì
+	 * coi "không tìm thấy entity" = "kho rỗng".
+	 *
+	 * @returns {{status:string,entity:object|null,entities:Array,
+	 *            reason:string|null,dimensionId:string|null,
+	 *            entityId:string|null,location:object|null,box:number,
+	 *            dirEntry:object|null}}
+	 */
+	resolve(nameKey, boxIndex = 1, player = null) {
+		const S = this.STATUS;
+		const box = Number(boxIndex);
+		const tag = this.baseNamespace + ":" + nameKey + "#" + box;
+		const cacheKey = nameKey + "#" + box;
+		const mk = (status, extra = {}) => ({
+			status, entity: null, entities: [], reason: null,
+			dimensionId: null, entityId: null, location: null,
+			box, tag, dirEntry: null, ...extra,
+		});
+		const fromEntry = (entry) => ({
+			dimensionId: entry?.dimensionId || null,
+			entityId: entry?.entityId || null,
+			location: entry?.location || null,
+			dirEntry: entry || null,
+		});
+		const dir = this._readDirectory(nameKey);
+		const entry = dir?.entries?.[String(box)] || null;
+
+		const accept = (e, dimId) => {
+			if (!e) return mk(S.UNAVAILABLE, { ...fromEntry(entry), reason: "entity-invalid" });
+			const container = this._getContainer(e);
+			if (!container) {
+				return mk(S.UNAVAILABLE, { ...fromEntry(entry), reason: "container-unavailable", entityId: e.id, dimensionId: dimId });
+			}
+			this._entityCache.set(cacheKey, { dimId, entityId: e.id });
+			this._boundEntityCache();
+			this._syncDirectoryFromEntity(nameKey, box, e, dimId);
+			let location = null;
+			try { if (e.location) location = { x: e.location.x, y: e.location.y, z: e.location.z }; } catch (_) {}
+			return mk(S.FOUND, { entity: e, entities: [e], entityId: e.id, dimensionId: dimId, location, dirEntry: this._readDirectory(nameKey)?.entries?.[String(box)] || entry });
+		};
+
+		// 1) RAM cache — nhanh nhất, nhưng vẫn phải verify tag (tránh id reuse).
 		const cached = this._entityCache.get(cacheKey);
 		if (cached) {
-			try {
-				const dim = mc.world.getDimension(cached.dimId);
-				if (dim) {
-					const entity = this._getEntityById(dim, cached.entityId, cached.dimId);
-					if (entity) {
-						log.entity("find: cached id OK", { shop: nameKey, box: boxIndex, entityId: cached.entityId, dim: cached.dimId });
-						return entity;
-					}
-					log.entity("find: cached id gone", { shop: nameKey, box: boxIndex, entityId: cached.entityId, dim: cached.dimId });
-				}
-			} catch (e) {
-				log.err("entity", e, { action: "find: _getEntityById", shop: nameKey, box: boxIndex });
-			}
+			let d = null;
+			try { d = mc.world.getDimension(cached.dimId); } catch (_) {}
+			const e = this._getEntityById(d, cached.entityId, cached.dimId, tag);
+			if (e) { log.entity("resolve: cache hit", { shop: nameKey, box, entityId: e.id }); return accept(e, cached.dimId); }
 			this._entityCache.delete(cacheKey);
 		}
 
-		const tag = this.baseNamespace + ":" + nameKey + "#" + boxIndex;
-		const dimensions = this._getDimensions();
-		for (const dName of dimensions) {
-			try {
-				const d = mc.world.getDimension(dName);
-				if (!d) continue;
-				const existing = d.getEntities({ type: this.ENTITY_TYPE, tags: [tag] });
-				if (existing && existing.length > 0) {
-					const e = existing[0];
-					if (e && typeof e.id === "string") {
-						this._entityCache.set(cacheKey, { dimId: d.id, entityId: e.id });
-						this._boundEntityCache();
-					}
-					log.entity("find: scanned hit", { shop: nameKey, box: boxIndex, dim: dName, entityId: e && e.id, found: existing.length });
-					return e;
-				}
-			} catch (e) {
-				log.err("entity", e, { action: "find: getEntities", shop: nameKey, box: boxIndex, dim: dName });
+		// 2) Directory có entry ⇒ kho ĐÃ tồn tại. Không tìm được entity chỉ là
+		//    UNAVAILABLE, KHÔNG phải EMPTY. Không xoá entry, không prune, không spawn.
+		if (entry) {
+			let d = null;
+			try { d = mc.world.getDimension(entry.dimensionId); } catch (_) {}
+			const e = this._getEntityById(d, entry.entityId, entry.dimensionId, tag);
+			if (e) { log.entity("resolve: directory id hit", { shop: nameKey, box, entityId: e.id }); return accept(e, entry.dimensionId); }
+
+			const found = this._scanTag(nameKey, box);
+			if (found.length === 1) {
+				// entityId có thể thay đổi sau save/restart; tag + box là định danh ổn định.
+				log.entity("resolve: directory rebind by tag", { shop: nameKey, box, oldId: entry.entityId, newId: found[0].entity.id });
+				return accept(found[0].entity, found[0].dimId);
 			}
+			if (found.length > 1) {
+				this._logConflict(nameKey, box, { reason: "multiple-entities", entityIds: found.map(f => f.entity.id) });
+				for (const f of found) this._syncDirectoryFromEntity(nameKey, box, f.entity, f.dimId);
+				return mk(S.CONFLICT, { ...fromEntry(entry), reason: "multiple-entities", entities: found.map(f => f.entity), entityId: found.map(f => f.entity.id).join(",") });
+			}
+			log.entity("resolve: UNAVAILABLE", { shop: nameKey, box, entityId: entry.entityId, legacy: entry.legacyUnresolved === true });
+			return mk(S.UNAVAILABLE, { ...fromEntry(entry), reason: entry.legacyUnresolved ? "legacy-unresolved" : "entity-not-loaded" });
 		}
-		log.entity("find: NOT FOUND", { shop: nameKey, box: boxIndex, tag });
-		return null;
+
+		// 3) Chưa có directory — quét tag để migrate world cũ.
+		const found = this._scanTag(nameKey, box);
+		if (found.length === 1) {
+			log.entity("resolve: legacy entity adopted", { shop: nameKey, box, entityId: found[0].entity.id });
+			return accept(found[0].entity, found[0].dimId);
+		}
+		if (found.length > 1) {
+			this._logConflict(nameKey, box, { reason: "multiple-entities-no-dir", entityIds: found.map(f => f.entity.id) });
+			for (const f of found) this._syncDirectoryFromEntity(nameKey, box, f.entity, f.dimId);
+			return mk(S.CONFLICT, { reason: "multiple-entities", entities: found.map(f => f.entity), entityId: found.map(f => f.entity.id).join(",") });
+		}
+
+		// 4) Không có entity. DP display data có item ⇒ legacy unresolved, KHÔNG EMPTY.
+		if (this._boxHasDpData(nameKey, box)) {
+			this._markLegacyUnresolved(nameKey, box, { reason: "legacy-dp-without-entity" });
+			return mk(S.UNAVAILABLE, { reason: "legacy-unresolved", ...fromEntry(this._readDirectory(nameKey)?.entries?.[String(box)]) });
+		}
+		return mk(S.EMPTY);
+	}
+
+	/** Wrapper tương thích cho các nội bộ cũ: trả entity hoặc null, không spawn. */
+	_findExistingEntity(nameKey, boxIndex = 1) {
+		return this.resolve(nameKey, boxIndex, null).entity;
+	}
+
+	/** Status của box chứa một logical slot — dùng cho UI/migration guard. */
+	getBoxStatus(nameKey, slot) {
+		const { box } = this._compute(slot);
+		return this.resolve(nameKey, box, null);
 	}
 
 	_getContainer(entity) {
 		if (!entity) return null;
-		const invComp = entity.getComponent("minecraft:inventory");
-		return invComp?.container ?? null;
+		try {
+			const invComp = entity.getComponent("minecraft:inventory");
+			return invComp?.container ?? null;
+		} catch (_) {
+			// Entity invalid / nằm ở chunk đã unload → KHÔNG được coi là rỗng.
+			return null;
+		}
 	}
 
 	_compute(idSlot) {
@@ -1012,6 +1362,10 @@ class ItemStorage {
 
 	forceRemoveEntity(entity) {
 		if (!entity) return;
+
+		// Entity bị xoá thật ⇒ bỏ metadata trỏ tới nó. Không đụng entry của
+		// entity khác, kể cả trong cùng shop.
+		this._removeDirectoryEntryForEntity(entity);
 
 		// Entity sắp chết → MỌI ItemStack lấy từ nó sẽ thành invalid.
 		// Bắt buộc dọn live cache của shop tương ứng, nếu không lần đọc sau
@@ -1138,132 +1492,130 @@ class ItemStorage {
 		}
 	}
 
-	set(player, nameKey, slot, item, callback) {
+	/**
+	 * Ghi 1 slot. Trả {ok, status, reason} để caller UI biết tại sao bị từ chối.
+	 * Nguyên tắc: UNAVAILABLE/CONFLICT ⇒ KHÔNG spawn, KHÔNG đụng RAM/live/DP.
+	 */
+	_writeSlot(player, nameKey, slot, item) {
 		const { box, local } = this._compute(slot);
 		log.flow("set", {
 			shop: nameKey, slot, box, local,
 			item: item ? (item.typeId ?? "?") : null,
 			amount: item ? item.amount : 0,
 		});
-		let entity = this._getOrCreateEntity(nameKey, box, player);
-		let container = this._getContainer(entity);
+		const status = this.resolve(nameKey, box, player);
+		if (status.status === this.STATUS.UNAVAILABLE || status.status === this.STATUS.CONFLICT || status.entities.length > 1) {
+			log.w("entity", "set refused: storage not writable", {
+				shop: nameKey, box, slot, status: status.status, reason: status.reason,
+				entityId: status.entityId,
+			});
+			return { ok: false, status: status.status, reason: status.reason || "storage-unavailable", box };
+		}
 
-		const doSet = (ent, cont) => {
-			if (!cont) return false;
+		let entity = status.status === this.STATUS.FOUND ? status.entity : this._spawnEntity(nameKey, box, player);
+		if (!entity) return { ok: false, status: this.STATUS.UNAVAILABLE, reason: "spawn-failed", box };
+		const container = this._getContainer(entity);
+		if (!container) return { ok: false, status: this.STATUS.UNAVAILABLE, reason: "container-unavailable", box };
+
+		try {
+			const isClear = !item;
+			container.setItem(local, item ? item.clone() : undefined);
+			// RAM-first: UI đọc được ngay, DP ghi gộp theo interval.
+			this._ramSetSlot(nameKey, slot, isClear ? null : item);
+			// Live cache: ItemStack thật, dùng cho so khớp NBT chính xác.
+			this._setLive(nameKey, slot, isClear ? null : item);
+			if (isClear) {
+				deleteShulkerCache(nameKey, slot);
+				this._clearEntityCache(nameKey, box);
+				if (this._getContainer(entity)) this._pruneBoxIfEmpty(nameKey, box, entity);
+			} else if (item && item.typeId.includes("shulker_box")) {
+				readShulker(item, player, nameKey, slot);
+			}
+			this.markStorageDirty();
+			return { ok: true, status: this.STATUS.FOUND, reason: null, box };
+		} catch (e) {
+			log.err("disk", e, { action: "_writeSlot", shop: nameKey, slot });
+			return { ok: false, status: "ERROR", reason: "write-failed", box };
+		}
+	}
+
+	/** API cũ: boolean. Call site quan trọng nên dùng setWithStatus(). */
+	set(player, nameKey, slot, item, callback) {
+		const result = this._writeSlot(player, nameKey, slot, item);
+		if (typeof callback === "function") callback(result.ok);
+		return result.ok;
+	}
+
+	/** API mới cho UI/admin: phân biệt rõ unavailable/conflict. */
+	setWithStatus(player, nameKey, slot, item) {
+		return this._writeSlot(player, nameKey, slot, item);
+	}
+
+	/**
+	 * Thêm item vào slot trống. KHÔNG spawn entity thay thế khi có bất kỳ box
+	 * nào đang UNAVAILABLE/CONFLICT — nếu không, item sẽ bị ghi vào entity mới
+	 * trong khi entity cũ (có dữ liệu) vẫn tồn tại → duplicate.
+	 */
+	_addWithStatus(player, nameKey, item) {
+		if (!item) return { ok: false, status: "NO_ITEM", reason: "no-item" };
+		log.flow("add", { shop: nameKey, item: item.typeId, amount: item.amount });
+		const MAX_BOX = 10;
+		const blockers = [];
+		const place = (entity, container, box, local) => {
 			try {
-				const isClear = !item;
-				cont.setItem(local, item ? item.clone() : undefined);
-				// RAM-first: UI đọc được ngay, DP ghi gộp theo interval.
-				this._ramSetSlot(nameKey, slot, isClear ? null : item);
-				// Live cache: ItemStack thật, dùng cho so khớp NBT chính xác.
-				this._setLive(nameKey, slot, isClear ? null : item);
-				if (isClear) {
-					deleteShulkerCache(nameKey, slot);
-					this._clearEntityCache(nameKey, box);
-					if (ent) {
-						this._pruneBoxIfEmpty(nameKey, box, ent);
-					}
-				} else {
-					if (item && item.typeId.includes("shulker_box")) {
-						readShulker(item, player, nameKey, slot);
-					}
-				}
-				return true;
+				container.setItem(local, item.clone());
+				const logicalSlot = (box - 1) * this.MAX_SLOTS + local;
+				this._ramSetSlot(nameKey, logicalSlot, item);
+				this._setLive(nameKey, logicalSlot, item);
+				this.markStorageDirty();
+				if (item.typeId.includes("shulker_box")) readShulker(item, player, nameKey, logicalSlot);
+				log.flow("add → placed", { shop: nameKey, box, local, slot: logicalSlot });
+				return { ok: true, status: this.STATUS.FOUND, reason: null, slot: logicalSlot };
 			} catch (e) {
-				log.err("disk", e, { action: "set" });
-				return false;
+				log.err("disk", e, { action: "add.place", shop: nameKey, box, local });
+				return { ok: false, status: "ERROR", reason: "write-failed", slot: null };
 			}
 		};
 
-		if (container) {
-			const result = doSet(entity, container);
-			if (typeof callback === 'function') callback(result);
-			// KHÔNG gọi cleanupAndMerge ở đây: nó quét entity cả 3 dimension.
-			// Việc gộp/dọn đã có GC định kỳ lo, và chỉ chạy khi storage bẩn.
-			if (result) {
-				this.markStorageDirty();
-			}
-			return result;
-		}
-
-		mc.system.run(() => {
-			entity = this._getOrCreateEntity(nameKey, box, player);
-			container = this._getContainer(entity);
-			if (container) {
-				const res = doSet(entity, container);
-				if (res) this.markStorageDirty();
-				if (typeof callback === 'function') callback(res);
-			} else {
-				mc.system.run(() => {
-					entity = this._getOrCreateEntity(nameKey, box, player);
-					container = this._getContainer(entity);
-					if (container) {
-						const res = doSet(entity, container);
-						if (res) this.markStorageDirty();
-						if (typeof callback === 'function') callback(res);
-					} else {
-						log.err("entity", new Error("No container after set retries"), { action: "set", shop: nameKey, slot });
-						if (typeof callback === 'function') callback(false);
-					}
-				});
-			}
-		});
-		return true;
-	}
-
-	add(player, nameKey, item) {
-		if (!item) return false;
-		log.flow("add", { shop: nameKey, item: item.typeId, amount: item.amount });
-		// KHÔNG xoá display data ở đây. Bản cũ gọi _dpDelete + _ramDelete khiến
-		// mọi UI đang cache bị mất dữ liệu và phải đọc lại entity. add() chỉ nên
-		// thêm vào slot trống và ghi RAM tương ứng.
-
-		const MAX_BOX = 10;
-
 		for (let box = 1; box <= MAX_BOX; box++) {
-			const entity = this._findExistingEntity(nameKey, box);
-			if (!entity) continue;
-			const container = this._getContainer(entity);
-			if (!container) continue;
+			const status = this.resolve(nameKey, box, player);
+			if (status.status === this.STATUS.UNAVAILABLE || status.status === this.STATUS.CONFLICT || status.entities.length > 1) {
+				blockers.push({ box, status: status.status, reason: status.reason });
+				continue;
+			}
+			if (status.status !== this.STATUS.FOUND) continue;
+			const container = this._getContainer(status.entity);
+			if (!container) { blockers.push({ box, status: this.STATUS.UNAVAILABLE, reason: "container-unavailable" }); continue; }
 			for (let i = 0; i < this.MAX_SLOTS; i++) {
-				if (!container.getItem(i)) {
-					container.setItem(i, item.clone());
-					const logicalSlot = (box - 1) * this.MAX_SLOTS + i;
-					this._ramSetSlot(nameKey, logicalSlot, item);
-					this._setLive(nameKey, logicalSlot, item);
-					this.markStorageDirty();
-					log.flow("add → placed", { shop: nameKey, box, local: i, slot: logicalSlot });
-					if (item.typeId.includes("shulker_box")) {
-						readShulker(item, player, nameKey, logicalSlot);
-					}
-					return true;
-				}
+				if (!container.getItem(i)) return place(status.entity, container, box, i);
 			}
 		}
 
+		if (blockers.length) {
+			log.w("entity", "add refused: unresolved storage", { shop: nameKey, blockers });
+			const worst = blockers.find(b => b.status === this.STATUS.CONFLICT) || blockers[0];
+			return { ok: false, status: worst.status, reason: worst.reason || "storage-unavailable", blockers };
+		}
+
+		// Mọi box đều EMPTY — an toàn tạo box đầu tiên.
 		for (let box = 1; box <= MAX_BOX; box++) {
-			if (!this._findExistingEntity(nameKey, box)) {
-				const entity = this._getOrCreateEntity(nameKey, box, player);
-				const container = this._getContainer(entity);
-				if (container) {
-					container.setItem(0, item.clone());
-					const logicalSlot = (box - 1) * this.MAX_SLOTS;
-					this._ramSetSlot(nameKey, logicalSlot, item);
-					this._setLive(nameKey, logicalSlot, item);
-					this.markStorageDirty();
-					log.flow("add → new box", { shop: nameKey, box, slot: logicalSlot });
-					if (item.typeId.includes("shulker_box")) {
-						readShulker(item, player, nameKey, logicalSlot);
-					}
-					return true;
-				}
-				break;
+			const status = this.resolve(nameKey, box, player);
+			if (status.status !== this.STATUS.EMPTY) continue;
+			const entity = this._spawnEntity(nameKey, box, player);
+			const container = this._getContainer(entity);
+			if (container) {
+				const res = place(entity, container, box, 0);
+				if (res.ok) log.flow("add → new box", { shop: nameKey, box, slot: res.slot });
+				return res;
 			}
+			return { ok: false, status: this.STATUS.UNAVAILABLE, reason: "spawn-no-container", box };
 		}
-
-		log.w("entity", "no space: too many boxes", { shop: nameKey, maxBoxes: 10 });
-		return false;
+		log.w("entity", "no space: too many boxes", { shop: nameKey, maxBoxes: MAX_BOX });
+		return { ok: false, status: "FULL", reason: "too-many-boxes" };
 	}
+
+	add(player, nameKey, item) { return this._addWithStatus(player, nameKey, item).ok; }
+	addWithStatus(player, nameKey, item) { return this._addWithStatus(player, nameKey, item); }
 
 	adds(player, nameKey, items) {
 		if (!items || items.length === 0) return false;
@@ -1276,45 +1628,71 @@ class ItemStorage {
 		return success;
 	}
 
-	getAll(player, nameKey) {
-		const result = [];
+	/**
+	 * API mới: trả {status, items, details}. Không bao giờ biến UNAVAILABLE hoặc
+	 * CONFLICT thành mảng rỗng. UI phải dùng hàm này để phân biệt.
+	 */
+	getAllDetailed(player, nameKey) {
+		const out = { status: this.STATUS.EMPTY, items: [], details: [] };
 		const t0 = Date.now();
 		let boxes = 0;
+		let hasData = false;
 
 		for (let box = 1; box <= 10; box++) {
-			const entity = this._findExistingEntity(nameKey, box);
-			if (!entity) continue;
-			boxes++;
+			const r = this.resolve(nameKey, box, player);
+			const detail = { box, status: r.status, reason: r.reason, entityId: r.entityId, dimensionId: r.dimensionId, location: r.location };
+			out.details.push(detail);
+			if (r.status === this.STATUS.UNAVAILABLE || r.status === this.STATUS.CONFLICT || r.entities.length > 1) continue;
+			if (r.status !== this.STATUS.FOUND) continue;
 
-			const container = this._getContainer(entity);
-			if (!container) continue;
-
-			let hasAny = false;
-			for (let i = 0; i < this.MAX_SLOTS; i++) {
-				const item = container.getItem(i);
-				if (item) hasAny = true;
-				result[(box - 1) * this.MAX_SLOTS + i] = item ? item.clone() : undefined;
+			const container = this._getContainer(r.entity);
+			// Chưa truy cập được container ⇒ KHÔNG prune, KHÔNG ghi cache null.
+			if (!container) {
+				detail.status = this.STATUS.UNAVAILABLE;
+				detail.reason = "container-unavailable";
+				continue;
 			}
-
-			if (!hasAny) {
-				this._pruneBoxIfEmpty(nameKey, box, entity);
+			boxes++;
+			let boxHasAny = false;
+			for (let i = 0; i < this.MAX_SLOTS; i++) {
+				let item = null;
+				try { item = container.getItem(i); } catch (e) {
+					detail.status = this.STATUS.UNAVAILABLE;
+					detail.reason = "container-read-failed";
+					break;
+				}
+				if (item) { boxHasAny = true; hasData = true; }
+				out.items[(box - 1) * this.MAX_SLOTS + i] = item ? item.clone() : undefined;
+			}
+			if (detail.status === this.STATUS.FOUND && !boxHasAny) {
+				this._pruneBoxIfEmpty(nameKey, box, r.entity);
 			}
 		}
+
+		if (out.details.some(d => d.status === this.STATUS.CONFLICT)) out.status = this.STATUS.CONFLICT;
+		else if (out.details.some(d => d.status === this.STATUS.UNAVAILABLE)) out.status = this.STATUS.UNAVAILABLE;
+		else if (boxes > 0 || hasData) out.status = this.STATUS.FOUND;
 		let filled = 0;
-		for (let i = 0; i < result.length; i++) if (result[i]) filled++;
-		log.ram("getAll", { shop: nameKey, boxes, slots: result.length, filled, ms: Date.now() - t0 });
-		return result;
+		for (let i = 0; i < out.items.length; i++) if (out.items[i]) filled++;
+		log.ram("getAllDetailed", { shop: nameKey, status: out.status, boxes, slots: out.items.length, filled, ms: Date.now() - t0 });
+		return out;
 	}
+
+	/** API cũ — vẫn trả array, nhưng caller phải dùng getAllDetailed khi cần phân biệt. */
+	getAll(player, nameKey) { return this.getAllDetailed(player, nameKey).items; }
 
 	clear(player, nameKey) {
 		if (!nameKey) return;
 		log.flow("clear", { shop: nameKey, player: player && player.name });
 
-		// Dọn DP/RAM/live cache đúng một lần, không phụ thuộc entity/dimension.
+		// Dọn DP/RAM/live/directory cache đúng một lần, không phụ thuộc entity/dimension.
+		// clear() là ý định xoá kho của admin ⇒ directory cũng phải biến mất,
+		// nếu không shop sẽ bị kẹt ở trạng thái UNAVAILABLE sau khi xoá.
 		this._dirty.delete(nameKey);
 		this._dpDelete(nameKey);
 		this._ramDelete(nameKey);
 		this._clearLiveFor(nameKey);
+		this._deleteDirectory(nameKey);
 		this.markStorageDirty();
 
 		// Shulker cache: xoá đúng một lần, bất kể shop có entity trong dimension
@@ -1391,12 +1769,13 @@ class ItemStorage {
 		if (!nameKey) return;
 		log.flow("deleteFor", { shop: nameKey, player: player && player.name });
 
-		// Xoá DP/RAM/entity cache/live cache đúng một lần.
+		// Xoá DP/RAM/entity/live/directory cache đúng một lần.
 		this._dirty.delete(nameKey);
 		this._dpDelete(nameKey);
 		this._ramDelete(nameKey);
 		this._clearEntityCacheFor(nameKey);
 		this._clearLiveFor(nameKey);
+		this._deleteDirectory(nameKey);
 		this.markStorageDirty();
 
 		// Shulker cache — không phụ thuộc có entity hay player.dimension.
@@ -1446,13 +1825,24 @@ class ItemStorage {
 			log.entity("deleteFor: processed", { shop: nameKey, dim: dimName, found: found.length, removed });
 		}
 
-		// Dọn cache entity/live lần cuối: forceRemoveEntity có thể đã đụng vào entity
-		// ở dimension khác trong lúc retry next tick.
+		// Dọn cache entity/live/directory lần cuối: forceRemoveEntity có thể đã đụng
+		// vào entity ở dimension khác trong lúc retry next tick.
 		this._clearEntityCacheFor(nameKey);
 		this._clearLiveFor(nameKey);
+		this._deleteDirectory(nameKey);
 		log.entity("deleteFor: done", { shop: nameKey, found: totalFound, removed: totalRemoved });
 	}
 
+	/**
+	 * Dọn duplicate. NGUYÊN TẮC BẢO TOÀN DỮ LIỆU:
+	 *  - Chuyển item sang ĐÚNG slot tương ứng trên primary khi slot đó trống.
+	 *  - TUYỆT ĐỐI không chuyển sang "slot trống đầu tiên" — slot đó có thể thuộc
+	 *    công thức/trade khác (mỗi trade 10 slot, storageOffset xác định vùng).
+	 *  - Slot đích đã có item ⇒ giữ nguyên cả hai, log conflict, không ghi đè,
+	 *    không tự gộp stack.
+	 *  - Container không truy cập được ⇒ giữ entity, giữ metadata.
+	 *  - Primary được chọn theo directory (ổn định), không theo thứ tự getEntities().
+	 */
 	cleanupAndMerge(validShopKeys) {
 		const dimensions = this._getDimensions();
 		let removedCount = 0;
@@ -1463,32 +1853,19 @@ class ItemStorage {
 				if (!dim) continue;
 
 				let all = [];
-				try {
-					all = dim.getEntities({ type: this.ENTITY_TYPE });
-				} catch(e) { continue; }
+				try { all = dim.getEntities({ type: this.ENTITY_TYPE }) || []; } catch(e) { continue; }
 
 				const groups = {};
 				const orphans = [];
-
 				for (const e of all) {
-					const tags = (typeof e.getTags === "function") ? e.getTags() : [];
-					const boxTag = tags.find(t => t.startsWith(this.baseNamespace + ":"));
-
-					if (!boxTag) {
-						orphans.push(e);
-						continue;
-					}
-
-					const match = boxTag.match(new RegExp("^" + this.baseNamespace + ":(.+)#\\d+$"));
-					if (match) {
-						const nameKey = match[1];
-						if (validShopKeys && !validShopKeys.includes(nameKey)) {
-							continue;
-						}
-					}
-
-					if (!groups[boxTag]) groups[boxTag] = [];
-					groups[boxTag].push(e);
+					let tags = [];
+					try { tags = (typeof e.getTags === "function") ? e.getTags() : []; } catch (_) {}
+					const boxTag = tags.find(t => (typeof t === "string") && t.startsWith(this.baseNamespace + ":"));
+					if (!boxTag) { orphans.push(e); continue; }
+					const match = boxTag.match(new RegExp("^" + this.baseNamespace + ":(.+)#(\\d+)$"));
+					if (match && validShopKeys && !validShopKeys.includes(match[1])) continue;
+					if (!groups[boxTag]) groups[boxTag] = { nameKey: match ? match[1] : null, box: match ? Number(match[2]) : null, entities: [] };
+					groups[boxTag].entities.push(e);
 				}
 
 				this._clearEntityCacheAll();
@@ -1497,58 +1874,152 @@ class ItemStorage {
 					removedCount++;
 				}
 
-				let duplicateCount = 0;
 				for (const tag in groups) {
-					const ents = groups[tag];
+					const { nameKey, box, entities: ents } = groups[tag];
 					if (ents.length <= 1) continue;
 
-					duplicateCount += (ents.length - 1);
-					ents.sort((a, b) => this._countItems(b) - this._countItems(a));
-
-					const primary = ents[0];
+					// --- Chọn primary ổn định ---
+					const dir = nameKey ? this._readDirectory(nameKey) : null;
+					const entry = dir?.entries?.[String(box)] || null;
+					const directoryPrimary = entry?.entityId ? ents.find(e => { try { return e.id === entry.entityId; } catch (_) { return false; } }) : null;
+					let primary = directoryPrimary && this._getContainer(directoryPrimary) ? directoryPrimary : null;
+					if (!primary) {
+						const sorted = [...ents].sort((a, b) => {
+							const diff = this._countItems(b) - this._countItems(a);
+							if (diff !== 0) return diff;
+							try { return String(a.id).localeCompare(String(b.id)); } catch (_) { return 0; }
+						});
+						primary = sorted[0];
+					}
+					if (nameKey && box) this._syncDirectoryFromEntity(nameKey, box, primary, dim.id, { primary: true });
 					const primaryCont = this._getContainer(primary);
 
-					for (let i = 1; i < ents.length; i++) {
-						const duplicate = ents[i];
+					for (const duplicate of ents) {
+						if (duplicate === primary) continue;
 						const duplicateCont = this._getContainer(duplicate);
 
-						if (primaryCont && duplicateCont) {
-							for (let slot = 0; slot < this.MAX_SLOTS; slot++) {
-								const dupItem = duplicateCont.getItem(slot);
-								if (dupItem) {
-									const primItem = primaryCont.getItem(slot);
-									if (!primItem) {
-										primaryCont.setItem(slot, dupItem);
-										duplicateCont.setItem(slot, undefined);
-									} else {
-										for (let emptySlot = 0; emptySlot < this.MAX_SLOTS; emptySlot++) {
-											if (!primaryCont.getItem(emptySlot)) {
-												primaryCont.setItem(emptySlot, dupItem);
-												duplicateCont.setItem(slot, undefined);
-												break;
-											}
-										}
-									}
-								}
+						if (!primaryCont || !duplicateCont) {
+							log.gc("duplicate retained: container unavailable", { tag, primaryId: primary?.id, duplicateId: duplicate?.id });
+							continue;
+						}
+
+						let hasConflict = false;
+						for (let slot = 0; slot < this.MAX_SLOTS; slot++) {
+							let dupItem = null;
+							try { dupItem = duplicateCont.getItem(slot); } catch (_) { hasConflict = true; break; }
+							if (!dupItem) continue;
+
+							let primItem = null;
+							try { primItem = primaryCont.getItem(slot); } catch (_) { hasConflict = true; break; }
+							if (!primItem) {
+								// ĐÚNG slot tương ứng, không tìm slot trống khác.
+								try { primaryCont.setItem(slot, dupItem); } catch (_) { hasConflict = true; continue; }
+								let moved = null;
+								try { moved = primaryCont.getItem(slot); } catch (_) {}
+								if (!moved) { hasConflict = true; continue; }
+								// Chỉ xoá nguồn SAU KHI đích đã xác nhận có item.
+								try { duplicateCont.setItem(slot, undefined); } catch (_) { hasConflict = true; }
+								log.gc("duplicate moved to exact slot", { tag, slot, entityId: duplicate.id, typeId: dupItem.typeId });
+							} else {
+								hasConflict = true;
+								this._logConflict(nameKey, box, {
+									reason: "slot-conflict", slot,
+									entityId: (() => { try { return duplicate.id; } catch (_) { return null; } })(),
+									primaryId: (() => { try { return primary.id; } catch (_) { return null; } })(),
+									typeId: (() => { try { return dupItem.typeId; } catch (_) { return "?"; } })(),
+									primaryTypeId: (() => { try { return primItem.typeId; } catch (_) { return "?"; } })(),
+								});
 							}
 						}
 
-						// Unloaded containers and overflow duplicates must retain their physical items.
-						if (primaryCont && duplicateCont && this._countItems(duplicate) === 0) {
+						// Chỉ remove duplicate khi container đọc được VÀ đã thật sự rỗng.
+						let dupEmpty = false;
+						try { dupEmpty = this._countItems(duplicate) === 0; } catch (_) {}
+						if (!hasConflict && dupEmpty) {
 							this.forceRemoveEntity(duplicate);
 							removedCount++;
 						} else {
-							log.gc("duplicate retained: container unavailable or items remain", { tag, entityId: duplicate.id });
+							log.gc("duplicate retained", { tag, entityId: duplicate.id, hasConflict, dupEmpty });
 						}
 					}
-
-			}
+				}
 			}
 		} catch (err) {
 			log.err("gc", err, { action: "cleanupAndMerge" });
 		}
 
 		return removedCount;
+	}
+
+	/**
+	 * Báo cáo directory cho admin: status hiện tại của từng box được ghi nhận.
+	 * Không tạo entity, không sửa dữ liệu.
+	 */
+	getDirectoryReport() {
+		const report = [];
+		let ids = [];
+		try { ids = (typeof mc.world.getDynamicPropertyIds === "function") ? mc.world.getDynamicPropertyIds() : []; } catch (_) {}
+		const names = new Set();
+		for (const id of ids) {
+			if (typeof id !== "string" || !id.startsWith(this.DP_DIR_PREFIX)) continue;
+			const tail = id.slice(this.DP_DIR_PREFIX.length);
+			if (tail.startsWith("part:")) continue; // dấu vết phân đoạn, không phải shop
+			try { names.add(decodeURIComponent(tail)); } catch (_) { names.add(tail); }
+		}
+		for (const nameKey of names) {
+			const dir = this._readDirectory(nameKey);
+			if (!dir) continue;
+			for (const key of Object.keys(dir.entries)) {
+				const box = Number(key);
+				const r = this.resolve(nameKey, box, null);
+				report.push({
+					nameKey, box, status: r.status, reason: r.reason,
+					entityId: r.entityId, dimensionId: r.dimensionId,
+					location: r.location || dir.entries[key]?.location || null,
+					legacyUnresolved: dir.entries[key]?.legacyUnresolved === true,
+					conflicts: Array.isArray(dir.conflicts?.[key]) ? dir.conflicts[key].length : 0,
+				});
+			}
+		}
+		return report;
+	}
+
+	/**
+	 * Recovery có chủ đích của admin: chỉ thử lại sau khi chunk gốc đã load
+	 * (player đứng gần vị trí đã ghi nhận, hoặc runtime có isChunkLoaded = true).
+	 * KHÔNG tạo ticking area cho mọi kho, KHÔNG spawn entity thay thế.
+	 */
+	recover(nameKey, box, player = null) {
+		const r = this.resolve(nameKey, box, player);
+		if (r.status === this.STATUS.FOUND) return { ok: true, status: r.status, entity: r.entity, reason: null };
+		const loc = r.location;
+		if (player && loc && Number.isFinite(loc.x) && Number.isFinite(loc.z)) {
+			let playerDim = null;
+			try { playerDim = player.dimension; } catch (_) {}
+			if (playerDim && r.dimensionId && playerDim.id && playerDim.id !== r.dimensionId) {
+				return { ok: false, status: r.status, reason: "wrong-dimension", location: loc };
+			}
+			const pl = player.location || { x: 0, y: 0, z: 0 };
+			const dx = pl.x - loc.x, dz = pl.z - loc.z;
+			if (Math.sqrt(dx * dx + dz * dz) > this.RECOVERY_RADIUS) {
+				return { ok: false, status: r.status, reason: "move-near-stored-location", location: loc };
+			}
+			if (playerDim && typeof playerDim.isChunkLoaded === "function" && !playerDim.isChunkLoaded(loc)) {
+				return { ok: false, status: r.status, reason: "chunk-not-loaded", location: loc };
+			}
+		}
+		const found = this._scanTag(nameKey, box);
+		if (found.length === 1) {
+			this._syncDirectoryFromEntity(nameKey, box, found[0].entity, found[0].dimId);
+			const e = found[0].entity;
+			this._entityCache.set(nameKey + "#" + box, { dimId: found[0].dimId, entityId: e.id });
+			return { ok: !!this._getContainer(e), status: this.STATUS.FOUND, entity: e, reason: this._getContainer(e) ? null : "container-unavailable" };
+		}
+		if (found.length > 1) {
+			this._logConflict(nameKey, box, { reason: "recovery-multiple", entityIds: found.map(f => f.entity.id) });
+			return { ok: false, status: this.STATUS.CONFLICT, reason: "multiple-entities", location: loc };
+		}
+		return { ok: false, status: r.status, reason: r.reason || "entity-not-found", location: loc };
 	}
 
 	_countItems(entity) {

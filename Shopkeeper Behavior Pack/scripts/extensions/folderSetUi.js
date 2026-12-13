@@ -28,6 +28,20 @@ function fsetMsg(player, key, params = []) {
 let ctx = null;
 export function setFolderSetContext(c) { ctx = c; }
 
+/**
+ * Trước khi xoá/mất reference, đảm bảo mọi storage liên quan đang truy cập được.
+ * Nếu UNAVAILABLE/CONFLICT thì dừng — item thật vẫn nằm trong entity cũ, không
+ * được xoá node rồi để mất đường quay lại.
+ */
+function fsetRefsReady(player, refs) {
+	if (!Array.isArray(refs) || refs.length === 0) return true;
+	if (typeof ctx?.storageStatusForUi !== "function") return true;
+	const names = new Set();
+	for (const r of refs) if (r && typeof r.storage === "string") names.add(r.storage);
+	for (const name of names) if (!ctx.storageStatusForUi(player, name)) return false;
+	return true;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers nội bộ
 // ─────────────────────────────────────────────────────────────────────────────
@@ -671,6 +685,7 @@ function fsetApplyDecoLayout(player, rootName, link, page, configId, expected = 
 		}).catch(e => log.err("ui", e, { action: "fsetApplyDecoLayout.confirm", rootName, link, page })));
 	}
 	const refs = collisions.flatMap(child => collectSubtreeStorageRefs(child));
+	if (refs.length && !fsetRefsReady(player, refs)) return folderSetUi(player, rootName, link, page);
 	if (refs.length) ctx.returnRefsToPlayer(player, refs);
 	if (refs.length) ctx.clearStorageRefs(player, refs);
 	const children = childrenOf(node);
@@ -797,6 +812,7 @@ function fsetDeleteNodeUI(player, rootName, link, page) {
 function fsetDeleteChild(player, rootName, link, child, page, onCancel = () => folderSetUi(player, rootName, link, page)) {
 	const refs = collectSubtreeStorageRefs(child);
 	const name = child.display_name ?? child.namespace;
+	if (!fsetRefsReady(player, refs)) return onCancel();
 
 	const doDelete = (returnItems) => {
 		const root = ctx.loadTradeRoot(rootName);
@@ -846,6 +862,7 @@ function fsetCreateItemAtSlot(player, rootName, link, absSlot, page) {
 		if (idx !== -1) {
 			// Đặt lại: không trả item cũ mà dọn hẳn (đã xác nhận từ menu "Đặt lại")
 			const refs = collectSubtreeStorageRefs(existing);
+			if (refs.length > 0 && !fsetRefsReady(player, refs)) return;
 			if (refs.length > 0) ctx.clearStorageRefs(player, refs);
 			childrenOf(node).splice(idx, 1);
 			ctx.saveTradeRoot(rootName, root);
@@ -881,7 +898,9 @@ function fsetCreateItemAtSlot(player, rootName, link, absSlot, page) {
 			storageOffset: offset
 		});
 		ctx.saveTradeRoot(rootName, curRoot);
-		Storage.set(player, rootName, offset + 0, item.clone());
+		if (typeof ctx.storageWriteForUi === "function") {
+			if (!ctx.storageWriteForUi(player, rootName, offset + 0, item.clone()).ok) return;
+		} else if (!Storage.set(player, rootName, offset + 0, item.clone())) return;
 		fsetMsg(player, "shopkeeper.trade.item.created");
 		mc.system.run(() => folderSetUi(player, rootName, link, page));
 	});
@@ -900,6 +919,7 @@ function fsetCreateFolderAtSlot(player, rootName, link, absSlot, page, isSet) {
 		const idx = childrenOf(node).findIndex(c => c && c.namespace === existing.namespace);
 		if (idx !== -1) {
 			const refs = collectSubtreeStorageRefs(existing);
+			if (refs.length > 0 && !fsetRefsReady(player, refs)) return;
 			if (refs.length > 0) ctx.clearStorageRefs(player, refs);
 			childrenOf(node).splice(idx, 1);
 			ctx.saveTradeRoot(rootName, root);
@@ -1090,6 +1110,7 @@ function fsetSaveDeco(player, rootName, link, absSlot, page, parsed, replaceName
 			const old = children[idx];
 			if (old && old.type !== "deco") {
 				const refs = collectSubtreeStorageRefs(old);
+				if (refs.length > 0 && !fsetRefsReady(player, refs)) return;
 				if (refs.length > 0) ctx.clearStorageRefs(player, refs);
 			}
 			children.splice(idx, 1);
@@ -1102,6 +1123,7 @@ function fsetSaveDeco(player, rootName, link, absSlot, page, parsed, replaceName
 		const idx = children.findIndex(c => c && c.namespace === occupant.namespace);
 		if (idx !== -1) {
 			const refs = collectSubtreeStorageRefs(occupant);
+			if (refs.length > 0 && !fsetRefsReady(player, refs)) return;
 			if (refs.length > 0) ctx.clearStorageRefs(player, refs);
 			children.splice(idx, 1);
 		}
