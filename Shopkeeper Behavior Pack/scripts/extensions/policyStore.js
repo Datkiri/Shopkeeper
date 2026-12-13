@@ -114,7 +114,7 @@ function assertKindAndId(kind, id) {
 	if (!KINDS.has(kind) || typeof id !== "string" || !/^[a-z0-9_-]{1,64}$/.test(id)) throw new Error("Invalid policy key");
 }
 
-export function createPolicyStore(world) {
+export function createPolicyStore(world, tradeStore = null) {
 	const cache = new Map();
 	function get(kind, id, now = Date.now()) {
 		assertKindAndId(kind, id);
@@ -183,16 +183,28 @@ export function createPolicyStore(world) {
 		assertKindAndId(kind, id);
 		if (id === "default") throw new Error("Cannot delete default policy");
 		const refs = kind === "shop" ? ["shopPolicyId"] : kind === "offer" ? ["offerPolicyId"] : [];
-		for (const propertyId of kind === "deco" ? [] : world.getDynamicPropertyIds()) {
-			if (!propertyId.startsWith("trade:")) continue;
-			const raw = world.getDynamicProperty(propertyId);
-			if (typeof raw !== "string") continue;
-			const containsReference = value => value && typeof value === "object" &&
-				(Object.entries(value).some(([name, child]) => refs.includes(name) &&
-					(name === "calendarIds" ? Array.isArray(child) && child.includes(id) : child === id)) ||
-				Object.values(value).some(containsReference));
+		// Quét mọi cây trade để tìm reference. Dùng tradeStore khi có (đọc được
+		// cả shop đã phân đoạn); fallback đường cũ nếu caller không truyền.
+		const containsReference = value => value && typeof value === "object" &&
+			(Object.entries(value).some(([name, child]) => refs.includes(name) &&
+				(name === "calendarIds" ? Array.isArray(child) && child.includes(id) : child === id)) ||
+			Object.values(value).some(containsReference));
+		const checkRaw = raw => {
+			if (typeof raw !== "string") return;
 			try { if (containsReference(JSON.parse(raw))) throw new Error("Policy is assigned or referenced"); }
 			catch (error) { if (error.message === "Policy is assigned or referenced") throw error; }
+		};
+		if (kind !== "deco" && tradeStore && typeof tradeStore.listNames === "function") {
+			for (const name of tradeStore.listNames(world.getDynamicPropertyIds())) {
+				let raw;
+				try { raw = tradeStore.readRaw(name); } catch (_) { raw = null; }
+				checkRaw(raw);
+			}
+		} else if (kind !== "deco") {
+			for (const propertyId of world.getDynamicPropertyIds()) {
+				if (!propertyId.startsWith("trade:")) continue;
+				checkRaw(world.getDynamicProperty(propertyId));
+			}
 		}
 		if (kind === "event") {
 			for (const offerId of list("offer")) {

@@ -61,12 +61,15 @@ export function isShulker(item) {
 }
 
 /**
- * Serialize một bundle's contents thành mảng plain record.
- * Bundle Bedrock expose nội dung qua component "minecraft:inventory".
+ * Serialize nội dung container của một item (bundle HOẶC shulker box) thành
+ * mảng plain record. Cả bundle và shulker đều expose nội dung qua component
+ * "minecraft:inventory", nên dùng chung 1 helper để không lệch field.
+ *
+ * Giữ tên export `serializeBundleContents` để tương thích với caller cũ.
  */
 export function serializeBundleContents(item, depth = 0) {
 	const out = [];
-	if (!item || depth > MAX_PREVIEW_DEPTH) return out;
+	if (!item || depth >= MAX_PREVIEW_DEPTH) return out;
 	try {
 		const invComp = item.getComponent ? item.getComponent("minecraft:inventory") : null;
 		const container = invComp?.container;
@@ -77,10 +80,13 @@ export function serializeBundleContents(item, depth = 0) {
 			out.push(serializeItem(child, depth + 1));
 		}
 	} catch (_) {
-		// Bundle lỗi container -> coi như rỗng, không làm hỏng luồng gọi.
+		// Container lỗi -> coi như rỗng, không làm hỏng luồng gọi.
 	}
 	return out;
 }
+
+/** Alias rõ nghĩa hơn cho caller mới. */
+export const serializeContainerContents = serializeBundleContents;
 
 /**
  * Lấy localizationKey AN TOÀN.
@@ -132,7 +138,10 @@ export function serializeItem(item, depth = 0) {
 		enchantments: plainEnchantments(item),
 		damage: plainDamage(item),
 	};
-	if (isBundle(item)) {
+	// Bundle VÀ shulker box đều có nội dung container cần serialize. Trước đây
+	// chỉ xử lý bundle, nên shulker lồng nhau mất `contents` trong display record
+	// (ItemStack thật trong entity vẫn đúng — chỉ UI/preview bị thiếu).
+	if (isBundle(item) || isShulker(item)) {
 		result.contents = serializeBundleContents(item, depth);
 	}
 	return result;

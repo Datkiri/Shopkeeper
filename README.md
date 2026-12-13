@@ -24,7 +24,8 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 - **Chính sách & cấu hình dùng lại (policy)** — thư viện policy cho shop, offer, event/calendar; gán hàng loạt, clone, chỉnh sửa, restock.
 - **Đơn hàng mỗi ngày (daily order)** — yêu cầu item, tiến độ, phần thưởng, "Today's Special" giảm thêm 10%.
 - **Mailbox** — nhận thưởng/host recipient, giao diện admin riêng.
-- **Shulker box** — đọc/ghi nội dung shulker vào storage, cache có hạn.
+- **Shulker box** — đọc/ghi nội dung shulker vào storage, cache có hạn; bundle/shulker lồng nhau được serialize preview tới 3 cấp.
+- **Trade DP an toàn cho shop lớn** — cây trade tự phân đoạn khi vượt ngưỡng Dynamic Property, ghi parts mới trước rồi mới publish, dọn generation cũ; shop cũ đọc nguyên dạng, lần ghi tiếp theo mới tự chuyển. Không mất shop khi ghi giữa chừng lỗi.
 - **Kho bền vững (storage)** — directory lưu metadata theo `nameKey#box` (dimension, entity id, vị trí, primary, conflict), phân biệt `FOUND / EMPTY / UNAVAILABLE / CONFLICT`, chống tạo entity trùng khi chunk unload, merge duplicate an toàn theo đúng slot, migration cho world cũ. Xem thêm [Storage diagnostics](#storage--khôi-phục) trong Shop Manager.
 - **Quản trị (Shop Manager)** — thêm/xoá shop, cleanup storage, diagnostics & recovery, spawn egg NPC.
 - **Đa ngôn ngữ** — 36 file `.lang`, dễ thêm bản dịch mới.

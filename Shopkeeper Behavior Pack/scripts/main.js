@@ -2,6 +2,7 @@ import * as mc from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 import { ChestFormData } from "./extensions/forms";
 import Storage from "./storage.js";
+import { createTradeStore } from "./tradeStore.js";
 import { Mailbox } from "./mailbox.js";
 import { openMailboxUi, openMailboxAdminUi } from "./extensions/mailboxUi.js";
 import { loadShulkerCache, sweepExpiredShulkerCache } from "./shulker.js";
@@ -17,7 +18,9 @@ import { shopLevel, discountedAmount, isSeasonOpen, availableStock, restockTime,
 import { createPolicyStore, DEFAULT_SHOP_POLICY, DEFAULT_OFFER_POLICY } from "./extensions/policyStore.js";
 import { editAssignedPolicyUi, editAssignedSuccessRateUi, policyLibraryUi, policySelectUi, decoLayoutPageUi } from "./extensions/policyAdminUi.js";
 
-const policyStore = createPolicyStore(mc.world);
+/** Cửa hàng trade DP — tự phân đoạn shop lớn, đọc/ghi/xoá có verify. */
+const tradeStore = createTradeStore(mc.world);
+const policyStore = createPolicyStore(mc.world, tradeStore);
 
 function _isUserCancelled(error) {
 	const value = String(error?.message || "").toLowerCase();
@@ -335,8 +338,8 @@ function loadTradeRoot(name) {
 		return cached;
 	}
 	try {
-		const key = "trade:" + name;
-		const raw = mc.world.getDynamicProperty(key);
+		// tradeStore tự nhận diện shop legacy (DP đơn) lẫn shop đã phân đoạn.
+		const raw = tradeStore.readRaw(name);
 		const result = raw ? JSON.parse(raw) : null;
 		_tradeRam.set(name, result);
 		log.trade("loadTradeRoot disk", {
@@ -354,9 +357,9 @@ function loadTradeRoot(name) {
 
 function saveTradeRoot(name, root) {
 	try {
-		const key = "trade:" + name;
 		const json = JSON.stringify(root);
-		mc.world.setDynamicProperty(key, json);
+		// writeRaw tự phân đoạn nếu vượt ngưỡng DP và verify đọc lại.
+		tradeStore.writeRaw(name, json);
 		_tradeRam.set(name, root); // update RAM cache
 		log.disk("saveTradeRoot DP+RAM", {
 			name,
@@ -1659,7 +1662,6 @@ function selectItemUi(player, shopId, link) {
 			sendTitle(player, "shopkeeper.item.invalid");
 			return;
 		}
-		const rootKey = "trade:" + shopId;
 		const data = loadTradeRoot(shopId);
 		if (!data) return;
 
@@ -4437,7 +4439,7 @@ async function migrateEntitiesCommand(player) {
 		let rootSaved = saveTradeRoot(rootName, root);
 		if (!rootSaved) {
 			try {
-				rootSaved = mc.world.getDynamicProperty("trade:" + rootName) === JSON.stringify(root);
+				rootSaved = tradeStore.verifyRaw(rootName, JSON.stringify(root));
 			} catch (_) {
 				rootSaved = false;
 			}
@@ -4490,10 +4492,8 @@ function getAllShops() {
 	if (_allShopsCache && _allShopsCacheVersion === _dataVersion) return _allShopsCache;
 	const ids = getCachedDpIds();
 	const shops = [];
-	for (const id of ids) {
-		if (typeof id !== "string" || !id.startsWith("trade:")) continue;
-		const name = id.substring(6);
-		if (!name || name === "ecraft") continue;
+	// listNames lọc cả shop legacy lẫn segmented, bỏ qua trade-part:* và ecraft.
+	for (const name of tradeStore.listNames(ids)) {
 		const root = loadTradeRoot(name);
 		if (!root) continue;
 		const children = root.children || [];
@@ -4539,8 +4539,8 @@ function deleteShop(player, shopName, returnTo = () => shopManagerUi(player)) {
 	}
 	(root.children || []).forEach(collectStorages);
 
-	// Xóa data JSON trước
-	mc.world.setDynamicProperty("trade:" + shopName, undefined);
+	// Xóa data JSON trước (kể cả các part segmented nếu shop lớn).
+	tradeStore.remove(shopName);
 	// Quan trọng: xoá cả RAM cache, nếu không shop đã xoá sẽ "tái xuất"
 	// trong getAllShops() vì _tradeRam vẫn giữ cây cũ.
 	// discardPending=true vì storage của shop này sắp bị Storage.deleteFor() xoá sạch.
@@ -5091,9 +5091,7 @@ function getAllActiveStorageNames() {
 	if (_activeStorageCache && _activeStorageCacheVersion === _dataVersion) return _activeStorageCache;
 	const ids = getCachedDpIds();
 	const active = new Set();
-	for (const id of ids) {
-		if (typeof id !== "string" || !id.startsWith("trade:")) continue;
-		const name = id.substring(6);
+	for (const name of tradeStore.listNames(ids)) {
 		const root = loadTradeRoot(name);
 		if (!root) continue;
 		active.add(name);
