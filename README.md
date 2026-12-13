@@ -411,6 +411,19 @@ node tests/run-all.mjs
 Bao gồm:
 - `mailbox-claiming.test.mjs` — 15 test: partial claim / túi đầy / addItem lỗi / spawn lỗi đều khôi phục `ready`; `recoverClaiming()` xử lý entry `claiming` sau reload.
 - `storage-settle.test.mjs` — 9 test: baseline withdraw, rollback túi đầy, và các nhánh `settle()` thất bại (không báo `ok` giả, item không mất).
+- `virtual-container-ui.beta.test.mjs` — 31 test: grid分页, click → restore + `enhancedTradeUi`, chặn rút item, nav trang, close/reopen, missing shop (dùng beta loader riêng).
+
+---
+
+## Beta: VirtualContainer UI (1.26.70 preview)
+
+[`Shopkeeper-Beta-VirtualContainer-1.26.70.mcaddon`](virtual-container-beta/README.md) là bản **thử nghiệm** dùng Script API beta (`@minecraft/server 2.13.0-beta`) để hiển thị bảng trade bằng **VirtualContainer** — icon là ItemStack thật nên hết hẳn lỗi lệch icon.
+
+```bash
+node virtual-container-beta/build-beta.mjs   # build lại từ source stable, không sửa source
+```
+
+Nguyên tắc: **VirtualContainer chỉ là UI** (mất khi reload, không sinh close event) nên không lưu trạng thái kinh tế; Storage Entity vẫn là backend. Mở bảng: `/scriptevent shopkeeperbeta:vc <shop> [link]`. Xem chi tiết, giới hạn và cách bật Beta APIs tại [`virtual-container-beta/README.md`](virtual-container-beta/README.md).
 
 ---
 
