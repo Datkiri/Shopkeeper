@@ -4,8 +4,9 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 
 | | |
 |---|---|
-| **Phiên bản Behavior Pack** | `1.3.1` |
-| **Phiên bản Resource Pack** | `1.5.1` |
+| **Phiên bản Behavior Pack** | `1.4.0` |
+| **Phiên bản Resource Pack** | `1.6.0` |
+| **Giao diện** | Chest UI (mặc định) hoặc ActionForm — đổi bằng `/scriptevent shopkeeper:ui <actionform\|chest\|status>` |
 | **Engine tối thiểu** | Minecraft Bedrock `1.26.32` |
 | **Script API** | `@minecraft/server` `2.9.0` (bản chính thức / stable), `@minecraft/server-ui` `2.1.0` |
 | **Ngôn ngữ giao diện** | 36 ngôn ngữ (`en_US`, `vi_VN`, `zh_CN`, `ja_JP`, `ko_KR`, `ru_RU`, …) |
@@ -31,6 +32,7 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 - **Kho bền vững (storage)** — directory lưu metadata theo `nameKey#box` (dimension, entity id, vị trí, primary, conflict), phân biệt `FOUND / EMPTY / UNAVAILABLE / CONFLICT`, chống tạo entity trùng khi chunk unload, merge duplicate an toàn theo đúng slot, migration cho world cũ. Xem thêm [Storage diagnostics](#storage--khôi-phục) trong Shop Manager.
 - **Quản trị (Shop Manager)** — thêm/xoá shop, cleanup storage, diagnostics & recovery, spawn egg NPC.
 - **Đa ngôn ngữ** — 36 file `.lang`, dễ thêm bản dịch mới.
+- **Hai giao diện trong một addon** — Chest UI (mặc định) và ActionForm; admin đổi lúc chơi, lựa chọn lưu trong Dynamic Property. Xem [Chuyển giao diện](#chuyển-giao-diện).
 
 ---
 
@@ -210,6 +212,23 @@ Scriptevent là cơ chế lệnh của Script API Bedrock, dùng để gọi cá
 | `/scriptevent namespace:<name> <link>` | Mở trực tiếp UI của một shop/node theo đường dẫn. `<name>` = NameKey của shop, `<link>` = đường dẫn node (vd `fset_1/3` cho set slot). Dùng để share/tester một trade cụ thể mà không cần click qua nhiều màn hình. Handler trong `main.js` chỉ chấp nhận id bắt đầu bằng `namespace:`. Ví dụ lấy được từ lore của Folder Set: `/scriptevent namespace:myshop fset_1/3`. |
 
 > Lệnh scriptevent ở trên kiểm tra tag `admin` ở handler tương ứng; player thường gọi sẽ bị bỏ qua.
+
+### Chuyển giao diện
+
+Addon chứa **cả hai** giao diện trong cùng một BP/RP. Admin chọn giao diện đang dùng bằng lệnh:
+
+| Lệnh | Chức năng |
+|---|---|
+| `/scriptevent shopkeeper:ui actionform` | Chuyển sang ActionForm (form nút bấm; chọn item bằng cách cầm item + right-click). |
+| `/scriptevent shopkeeper:ui chest` | Chuyển về Chest UI. |
+| `/scriptevent shopkeeper:ui status` | Báo giao diện hiện tại, không thay đổi. |
+
+- **Mặc định**: `chest` (khớp hành vi gốc).
+- **Lưu**: Dynamic Property `shopkeeper:ui-mode` — giữ nguyên qua reload world / join lại. Giá trị lạ tự động đặt lại `chest`.
+- **Yêu cầu**: tag `admin`. Player thường bị từ chối; giá trị không phân biệt hoa/thường.
+- **Cheats tắt**: `/scriptevent` cần cheats. Dùng nút **"Giao diện"** trong form **Settings** của một trade (admin) — nút này gọi cùng hàm `setUiMode()` và cũng kiểm tra `admin`. Nút bấm chuyển đổi giữa hai chế độ.
+- Admin nhận thông báo chế độ khi join world và khi có admin khác đổi chế độ (`player.sendMessage`, không dùng title/actionbar).
+- Ở chế độ ActionForm, node Folder Set được hiển thị như thư mục thường và lore `UI: /scriptevent namespace:…` bị bỏ.
 
 ---
 

@@ -18,10 +18,46 @@ import { folderSetUi, setFolderSetContext, fsetOpenParent } from "./extensions/f
 import { shopLevel, discountedAmount, isSeasonOpen, availableStock, restockTime, eventWindow, advanceQuest, dailyOrderCandidate, policyDiscount, tradeAccessReason } from "./extensions/shopFeatures.js";
 import { createPolicyStore, DEFAULT_SHOP_POLICY, DEFAULT_OFFER_POLICY } from "./extensions/policyStore.js";
 import { editAssignedPolicyUi, editAssignedSuccessRateUi, policyLibraryUi, policySelectUi, decoLayoutPageUi } from "./extensions/policyAdminUi.js";
+// Unified UI: mode switch + ActionForm presentation. Business logic stays here.
+import { getUiMode, setUiMode, isActionFormMode, getUiModeStatus } from "./extensions/uiMode.js";
+import {
+	initActionFormUi, handlePickEvent, clearActionFormPickState,
+	openActionFormFolder, openActionFormTrade
+} from "./extensions/actionformUi.js";
+import {
+	initActionFormAdminUi, openActionFormDeleteNode, openActionFormImportFolder,
+	openActionFormShopManager, openActionFormStoragePage,
+	openActionFormIngredientSelect, openActionFormInventorySelect
+} from "./extensions/actionformAdminUi.js";
 
 /** Cửa hàng trade DP — tự phân đoạn shop lớn, đọc/ghi/xoá có verify. */
 const tradeStore = createTradeStore(mc.world);
 const policyStore = createPolicyStore(mc.world, tradeStore);
+
+/**
+ * Presentation-only bridge: ActionForm screens call these upstream helpers.
+ * Every DP/storage write remains in origin/main (P0 fixes c7c4c55 / fe90c16 / a15f5b0).
+ */
+const actionFormContext = {
+	mc, tradeStore, policyStore,
+	isPlayerValid, isAdminNow, sendTitle, sendItemTitle,
+	getNode, getParentLink, loadTradeRoot, saveTradeRoot, isItemShopRoot,
+	getDailySpecialNamespace, activeTrade, stockDisplay, checkTradeAccess,
+	playerShopProgress, effectiveShopPolicy, effectiveReduction, shopLevel,
+	discountedAmount, discountedIngredients, ingredientAmount, itemKeyOf, normalizeItem,
+	questStatus, getItemDisplayName, getItemNameRawtext, getDisplayDurability, getDisplayLore,
+	_wrapDisplay, getStatusRaw,
+	storageReadForUi, storageWriteForUi, storageStatusNotice,
+	beginAssetOp: _beginAssetOp, endAssetOp: _endAssetOp,
+	craftOnce, craftMultiple, newTradeId, getFreeOffset, bumpDataVersion,
+	openDailyOrderBoard, setting, createCategory, createNewTradeItem, editFolderProperties,
+	deleteChoiceForm, removeSellItemAsAdmin, returnRefsToPlayer, clearStorageRefs,
+	getAllShops, showShopActions, toolMenuUi, storeImportedTrade,
+	policyLibraryUi,
+	openActionFormFolder, openActionFormTrade
+};
+initActionFormUi(actionFormContext);
+initActionFormAdminUi(actionFormContext);
 
 function _isUserCancelled(error) {
 	const value = String(error?.message || "").toLowerCase();
@@ -1765,6 +1801,7 @@ function importFolderUi(player, rootName, link, items, page = 0, back = null) {
 	const children = node.children || [];
 	const maxPage = Math.max(0, Math.ceil(children.length / 28) - 1);
 	page = Math.max(0, Math.min(page, maxPage));
+	if (isActionFormMode(mc.world)) return openActionFormImportFolder(player, rootName, link, items, page, back);
 	const form = new ChestFormData("54").title(maxPage ? `${node.display_name ?? rootName} §8(${page + 1}/${maxPage + 1})` : node.display_name ?? rootName);
 	applyFolderPattern(form);
 	const inventory = player.getComponent("minecraft:inventory")?.container;
@@ -1915,6 +1952,9 @@ function toolMenuUi(player) {
 }
 
 mc.world.beforeEvents.itemUse.subscribe(ev => {
+	// ActionForm mode: hold an item + right-click confirms an ingredient/sell pick.
+	// handlePickEvent() clones in the restricted event; all writes are deferred.
+	if (isActionFormMode(mc.world) && handlePickEvent(ev)) return;
 	const player = ev.source;
 	if (!player?.hasTag("admin") || ev.itemStack?.typeId !== "shopkeeper:tool") return;
 	const useTick = mc.system.currentTick;
@@ -2191,6 +2231,7 @@ function deleteNodeUI(player, rootName, parentLink) {
 		}
 		return String(n);
 	}
+	if (isActionFormMode(mc.world)) return openActionFormDeleteNode(player, rootName, parentLink);
 	const form = new ChestFormData("54").title({ translate: "shopkeeper.delete.title" });
 	applyFolderPattern(form);
 	const children = parent.children;
@@ -2640,6 +2681,7 @@ function folderUi(player, name, link, requestedPage, parentPage) {
 	let shopTitle = node.display_name ?? name;
 	// Note: for pure "Vật phẩm" roots we redirect before reaching here (see isItemShopRoot guard above).
 	// No need for special [Vật phẩm] prefix in this path.
+	if (isActionFormMode(mc.world)) return openActionFormFolder(player, name, link, requestedPage, parentPage);
 	const form = new ChestFormData("54").title(shopTitle);
 	applyFolderPattern(form);
 	const children = node.children || [];
@@ -2697,14 +2739,17 @@ function folderUi(player, name, link, requestedPage, parentPage) {
 			}
 			if (player.hasTag("admin")) {
 				const nextLink = link.length > 0 ? link + "/" + child.namespace : child.namespace;
-				const uiLine = `UI: /scriptevent namespace:${name} ${nextLink}`;
 				const loreObj = { rawtext: [] };
 				for (let li = 0; li < loreArr.length; li++) {
 					loreObj.rawtext.push({ text: loreArr[li] });
 					if (li < loreArr.length - 1) loreObj.rawtext.push({ text: "\n" });
 				}
-				if (loreArr.length > 0) loreObj.rawtext.push({ text: "\n" });
-				loreObj.rawtext.push({ text: "§7" }, { text: uiLine });
+				// ActionForm mode uses buttons, not scriptevent links in lore.
+				if (!isActionFormMode(mc.world)) {
+					const uiLine = `UI: /scriptevent namespace:${name} ${nextLink}`;
+					if (loreArr.length > 0) loreObj.rawtext.push({ text: "\n" });
+					loreObj.rawtext.push({ text: "§7" }, { text: uiLine });
+				}
 				form.button(
 					slot,
 					child.display_name ?? child.namespace,
@@ -2773,7 +2818,7 @@ function folderUi(player, name, link, requestedPage, parentPage) {
 				const status = getStatusRaw({ ...mat, amount: required }, missing);
 				sellLoreObj.rawtext.push(...status.rawtext);
 			}
-			if (player.hasTag("admin")) {
+			if (player.hasTag("admin") && !isActionFormMode(mc.world)) {
 				const itemLink = link.length > 0 ? link + "/" + child.namespace : child.namespace;
 				const uiLine = `UI: /scriptevent namespace:${name} ${itemLink}`;
 				sellLoreObj.rawtext.push({ text: "\n" }, { text: "§7" }, { text: uiLine });
@@ -2968,6 +3013,7 @@ async function removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem
 }
 
 function enhancedTradeUi(player, rootName, tradeNode, link) {
+	if (isActionFormMode(mc.world)) return openActionFormTrade(player, rootName, tradeNode, link);
 	const storageName = tradeNode.storage ?? rootName;
 	const offset = tradeNode.storageOffset || 0;
 	log.open("enhancedTradeUi", { player: player.name, rootName, storageName, offset, link });
@@ -3542,10 +3588,17 @@ function setting(player, tradeNode, rootName, link) {
 	form.button({ translate: "shopkeeper.policy.edit.current" });
 	form.button({ translate: "shopkeeper.daily.order.admin.ingredient" });
 	form.button({ translate: "shopkeeper.policy.refill.now" });
-	form.button({ translate: "shopkeeper.back" });
+	form.button({ translate: "shopkeeper.ui.mode.button" }); // 6 — no-cheat UI switch
+	form.button({ translate: "shopkeeper.back" }); // 7
 	_guardForm(form.show(player).then(result => {
 		if (!player.hasTag("admin")) return;
-	if (result.canceled || result.selection === 6) return back();
+	if (result.canceled || result.selection === 7) return back();
+	if (result.selection === 6) {
+			const next = isActionFormMode(mc.world) ? "chest" : "actionform";
+			const outcome = setUiMode(mc.world, next, player);
+			player.sendMessage(outcome.message);
+			return back();
+		}
 		if (result.selection === 1) return policyLibraryUi(player, policyStore, back);
 	if (result.selection === 2) return editAssignedSuccessRateUi(player, policyStore, node.offerPolicyId || "default", back);
 	if (result.selection === 3) return editAssignedPolicyUi(player, policyStore, "offer", node.offerPolicyId || "default", back);
@@ -4191,6 +4244,7 @@ function removeIngredient(player, storageName, sellItem, inventory, rootName, tr
 		sendTitle(player, "shopkeeper.ingredient.none");
 		return;
 	}
+	if (isActionFormMode(mc.world)) return openActionFormIngredientSelect(player, storageName, sellItem, inventory, rootName, tradeNode, link);
 	const form = new ChestFormData("54").title({ translate: "shopkeeper.ingredient.select.title" });
 	for (let i = 0; i < 54; i++) form.button(i, "", [], "textures/blocks/glass_black", 1);
 	for (let i = 0; i < available.length; i++) {
@@ -4717,6 +4771,7 @@ function storageDiagnosticsUi(player, onBack = () => shopManagerUi(player)) {
 }
 
 function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(player)) {
+	if (isActionFormMode(mc.world)) return openActionFormShopManager(player, page, query, onBack);
 	const shops = getAllShops().filter(shop => `${shop.name} ${shop.displayName}`.toLowerCase().includes(query.toLowerCase()));
 	page = Math.max(0, Math.min(page, Math.max(0, Math.ceil(shops.length / 28) - 1)));
 	log.open("shopManagerUi", { player: player.name, shops: shops.length });
@@ -4840,6 +4895,7 @@ function openStoragePage(player, storageName, page, searchKey, onBack = () => sh
 	const maxPage = Math.max(0, Math.floor((filtered.length - 1) / pageSize));
 	if (page < 0) page = 0;
 	if (page > maxPage) page = maxPage;
+	if (isActionFormMode(mc.world)) return openActionFormStoragePage(player, storageName, page, searchKey, onBack);
 	const form = new ChestFormData("54")
 		.title({ translate: "shopkeeper.storage.title", with: [String(page + 1)] });
 	form.pattern(
@@ -4949,6 +5005,7 @@ function openStoragePage(player, storageName, page, searchKey, onBack = () => sh
 }
 
 function selectItemFromInventory(player, previewItem, callback) {
+	if (isActionFormMode(mc.world)) return openActionFormInventorySelect(player, previewItem, callback);
 	const form = new ChestFormData("54").title({ translate: "shopkeeper.inventory.select.title" });
 	const preview = previewItem ? getDisplayLore(previewItem, undefined, undefined).rawtext : [];
 	form.pattern(
@@ -5062,6 +5119,29 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 			player.sendMessage(`§a[Shopkeeper] Offset custom item = ${n}. ID >= 850 sẽ được cộng ${n}.`);
 		} else {
 			player.sendMessage("§c[Shopkeeper] Không thể lưu offset.");
+		}
+	});
+});
+
+// /scriptevent shopkeeper:ui <actionform|chest|status> — admin only.
+mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
+	if (ev.id !== "shopkeeper:ui") return;
+	const player = ev.sourceEntity;
+	if (!player || player.typeId !== "minecraft:player" || !isAdminNow(player)) return;
+	const raw = String(ev.message ?? "").trim();
+	mc.system.run(() => {
+		if (!isAdminNow(player)) return; // re-check after deferral
+		const isStatus = raw.toLowerCase() === "status";
+		const outcome = isStatus ? getUiModeStatus(mc.world, player) : setUiMode(mc.world, raw, player);
+		player.sendMessage(outcome.message);
+		if (outcome.ok && !isStatus) {
+			for (const admin of mc.world.getAllPlayers()) {
+				if (admin === player || !isAdminNow(admin)) continue;
+				admin.sendMessage({ rawtext: [
+					{ translate: "shopkeeper.prefix" },
+					{ translate: "shopkeeper.ui.mode.broadcast", with: [player.name, outcome.mode] }
+				] });
+			}
 		}
 	});
 });
@@ -5191,6 +5271,11 @@ mc.world.afterEvents.playerSpawn.subscribe(({ player, initialSpawn }) => {
 			{ translate: "shopkeeper.prefix" },
 			{ translate: "shopkeeper.mailbox.new_items", with: [String(newItems)] }
 		] });
+		// Admin-only mode notice on join (chat only — no title/actionbar in this event).
+		if (isAdminNow(player)) player.sendMessage({ rawtext: [
+			{ translate: "shopkeeper.prefix" },
+			{ translate: "shopkeeper.ui.mode.join", with: [getUiMode(mc.world)] }
+		] });
 	});
 });
 
@@ -5214,6 +5299,7 @@ function flushAndStopFlusher(tag) {
 try {
 	mc.world.afterEvents.playerLeave.subscribe(event => {
 		Mailbox.markLeft(event.playerId);
+		if (event.player) clearActionFormPickState(event.player);
 		if (mc.world.getAllPlayers().length === 0) flushAndStopFlusher("playerLeave.last");
 	});
 } catch (e) { log.err("disk", e, { action: "playerLeave.flush.subscribe" }); }
