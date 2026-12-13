@@ -4142,15 +4142,31 @@ mc.system.beforeEvents?.startup?.subscribe(init => {
 		const player = ctx.sourceEntity;
 		if (player instanceof mc.Player) {
 			mc.system.run(() => {
-				if (!loadTradeRoot("ecraft")) {
-					const root = {
-						namespace: "root",
-						shopId: "s_ecraft",
-						shopPolicyId: "default",
-						display_name: "Ecraft",
-						children: []
-					};
-					saveTradeRoot("ecraft", root);
+				const existed = loadTradeRoot("ecraft");
+				// Không tạo lại root nếu đã tồn tại — giữ nguyên children, storage
+				// offset và mọi field khác (không reset trade cũ).
+				const root = existed || {
+					namespace: "root",
+					shopId: "s_ecraft",
+					shopPolicyId: "default",
+					display_name: "Ecraft",
+					children: []
+				};
+				// Ecraft LUÔN là folder shop. Backfill root cũ thiếu shop_type,
+				// hoặc chuẩn hóa root có shop_type khác — chỉ đụng đúng 1 field,
+				// để isItemShopRoot() không rơi vào heuristic 1-item legacy.
+				const needSave = !existed || root.shop_type !== "folder";
+				if (root.shop_type !== "folder") {
+					log.mig("ecraft shop_type → folder", {
+						shop: "ecraft",
+						was: existed ? (root.shop_type ?? "(missing)") : "(new root)"
+					});
+					root.shop_type = "folder";
+				}
+				// Chỉ mở UI sau khi save thành công (tạo mới hoặc migration).
+				if (needSave && !saveTradeRoot("ecraft", root)) {
+					log.err("trade", new Error("saveTradeRoot failed for ecraft root"), { action: "e:ecraft" });
+					return;
 				}
 				folderUi(player, "ecraft", "");
 			});
