@@ -1910,6 +1910,69 @@ function beginTradeImport(player, rootName) {
 	return true;
 }
 
+/**
+ * Shared ModalFormData used when tagging an NPC with a shop.
+ * Extracted verbatim from the playerInteractWithEntity path so the admin
+ * quick-spawn scriptevent can reuse the exact same setup flow.
+ */
+function setupNpcUi(player, npc) {
+	_guardForm(new ModalFormData()
+		.title({ translate: "shopkeeper.setup.title" })
+		.dropdown({ translate: "shopkeeper.setup.type.label" }, [
+			{ translate: "shopkeeper.setup.type.item" },
+			{ translate: "shopkeeper.setup.type.folder" },
+			{ translate: "shopkeeper.setup.type.folderset" }
+		])
+		.textField({ translate: "shopkeeper.setup.tag.label" }, "", { defaultValue: "" })
+		.show(player)
+		.then(res => {
+			if (res.canceled) return;
+			const shopType = res.formValues[0];
+			const rawTag = res.formValues[1]?.trim();
+			if (!rawTag || !/^[a-zA-Z0-9_]+$/.test(rawTag)) {
+				sendTitle(player, "shopkeeper.tag.invalid");
+				return;
+			}
+			const existingRoot = loadTradeRoot(rawTag);
+			// Giữ nguyên shop_type thật của data khi gắn thêm NPC cho shop sẵn có
+			// (trước đây: root folderSet bị hạ về "folder" → UI sai loại).
+			const actualType = existingRoot
+				? (existingRoot.shop_type === "item" ? "item" : existingRoot.shop_type === "folderSet" ? "folderSet" : "folder")
+				: (shopType === 0 ? "item" : shopType === 2 ? "folderSet" : "folder");
+			const typeStr = actualType;
+			const finalTag = `shopkeeper:${rawTag}:${typeStr}`;
+			npc.addTag(finalTag);
+			if (!existingRoot) {
+				const root = {
+					namespace: "root",
+					shopId: `s_${rawTag}`,
+					shopPolicyId: "default",
+					display_name: "Shop",
+					children: [],
+					shop_type: shopType === 0 ? "item" : shopType === 2 ? "folderSet" : "folder"
+				};
+				saveTradeRoot(rawTag, root);
+			}
+			if (!existingRoot) {
+				if (shopType === 0) {
+					selectItemUi(player, rawTag);
+				} else if (shopType === 1) {
+					sendTitle(player, "shopkeeper.folder.shop.created", [rawTag]);
+				} else if (shopType === 2) {
+					sendTitle(player, "shopkeeper.folderset.shop.created", [rawTag]);
+					// Mở ngay UI set (toàn slot "+") để admin bắt đầu đặt item
+					mc.system.run(() => folderSetUi(player, rawTag, "", 0));
+				}
+			} else {
+				// Reusing existing shop tag for additional NPC/entity for the same shop.
+				// Do not force selectItemUi again. Use actual type from data for the tag.
+				player.sendMessage({
+					rawtext: [{ translate: "shopkeeper.npc.assigned", with: [rawTag, typeStr] }]
+				});
+			}
+		}), "shopSetup");
+}
+
 function toolMenuUi(player) {
 	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
 	const importState = pendingTradeImports.get(player);
@@ -2030,63 +2093,7 @@ mc.world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
 	}
 	if (!player.hasTag("admin") || !item || item.typeId !== "shopkeeper:tool") return;
 	ev.cancel = true;
-	mc.system.run(() => {
-	_guardForm(new ModalFormData()
-		.title({ translate: "shopkeeper.setup.title" })
-		.dropdown({ translate: "shopkeeper.setup.type.label" }, [
-			{ translate: "shopkeeper.setup.type.item" },
-			{ translate: "shopkeeper.setup.type.folder" },
-			{ translate: "shopkeeper.setup.type.folderset" }
-		])
-		.textField({ translate: "shopkeeper.setup.tag.label" }, "", { defaultValue: "" })
-		.show(player)
-		.then(res => {
-			if (res.canceled) return;
-			const shopType = res.formValues[0];
-			const rawTag = res.formValues[1]?.trim();
-			if (!rawTag || !/^[a-zA-Z0-9_]+$/.test(rawTag)) {
-				sendTitle(player, "shopkeeper.tag.invalid");
-				return;
-			}
-			const existingRoot = loadTradeRoot(rawTag);
-			// Giữ nguyên shop_type thật của data khi gắn thêm NPC cho shop sẵn có
-			// (trước đây: root folderSet bị hạ về "folder" → UI sai loại).
-			const actualType = existingRoot
-				? (existingRoot.shop_type === "item" ? "item" : existingRoot.shop_type === "folderSet" ? "folderSet" : "folder")
-				: (shopType === 0 ? "item" : shopType === 2 ? "folderSet" : "folder");
-			const typeStr = actualType;
-			const finalTag = `shopkeeper:${rawTag}:${typeStr}`;
-			npc.addTag(finalTag);
-			if (!existingRoot) {
-				const root = {
-					namespace: "root",
-					shopId: `s_${rawTag}`,
-					shopPolicyId: "default",
-					display_name: "Shop",
-					children: [],
-					shop_type: shopType === 0 ? "item" : shopType === 2 ? "folderSet" : "folder"
-				};
-				saveTradeRoot(rawTag, root);
-			}
-			if (!existingRoot) {
-				if (shopType === 0) {
-					selectItemUi(player, rawTag);
-				} else if (shopType === 1) {
-					sendTitle(player, "shopkeeper.folder.shop.created", [rawTag]);
-				} else if (shopType === 2) {
-					sendTitle(player, "shopkeeper.folderset.shop.created", [rawTag]);
-					// Mở ngay UI set (toàn slot "+") để admin bắt đầu đặt item
-					mc.system.run(() => folderSetUi(player, rawTag, "", 0));
-				}
-			} else {
-					// Reusing existing shop tag for additional NPC/entity for the same shop.
-					// Do not force selectItemUi again. Use actual type from data for the tag.
-					player.sendMessage({
-						rawtext: [{ translate: "shopkeeper.npc.assigned", with: [rawTag, typeStr] }]
-					});
-				}
-			}), "shopSetup");
-	});
+	mc.system.run(() => setupNpcUi(player, npc));
 
 });
 
@@ -5143,6 +5150,38 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 				] });
 			}
 		}
+	});
+});
+
+// Admin quick-spawn: create an NPC at the admin's feet and open the shared shop setup form.
+mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
+	if (ev.id !== "shopkeeper:spawn_trade_npc") return;
+	const player = ev.sourceEntity;
+	if (!player || player.typeId !== "minecraft:player" || !isAdminNow(player)) return;
+	mc.system.run(() => {
+		if (!isAdminNow(player)) return;
+		const loc = player.location;
+		const pos = {
+			x: Math.floor(loc.x) + 0.5,
+			y: Math.floor(loc.y),
+			z: Math.floor(loc.z) + 0.5
+		};
+		let npc;
+		try {
+			npc = player.dimension.spawnEntity("minecraft:npc", pos);
+		} catch (error) {
+			log.err("flow", error, { action: "spawnTradeNpc.spawn" });
+			player.sendMessage({ rawtext: [
+				{ translate: "shopkeeper.prefix" },
+				{ translate: "shopkeeper.npc.quick.failed" }
+			] });
+			return;
+		}
+		player.sendMessage({ rawtext: [
+			{ translate: "shopkeeper.prefix" },
+			{ translate: "shopkeeper.npc.quick.created" }
+		] });
+		setupNpcUi(player, npc);
 	});
 });
 

@@ -3,7 +3,8 @@
  *
  * Mode is persisted in Dynamic Property `shopkeeper:ui-mode`. All business
  * logic stays in origin/main; this module only reads/validates the preference.
- * No event subscriptions here (they live in main.js).
+ * Worlds without the DP default to ActionForm; worlds that already saved a
+ * mode keep their saved choice. No event subscriptions here (they live in main.js).
  */
 
 import { log } from "../logger.js";
@@ -22,7 +23,8 @@ function modeMessage(key, withValues = []) {
 }
 
 /**
- * Read the active UI mode.
+ * Read the active UI mode. Default for a fresh world is ActionForm; an
+ * already-persisted valid mode is always honoured (upgrade-safe).
  * @param {object} worldRef mc.world
  * @returns {"chest"|"actionform"} always a valid mode
  */
@@ -30,17 +32,17 @@ export function getUiMode(worldRef) {
 	try {
 		const raw = worldRef?.getDynamicProperty?.(UI_MODE_DP);
 		if (raw === UI_MODE_ACTIONFORM) return UI_MODE_ACTIONFORM;
-		if (raw === UI_MODE_CHEST || raw === undefined || raw === null) return UI_MODE_CHEST;
+		if (raw === UI_MODE_CHEST || raw === undefined || raw === null) return UI_MODE_ACTIONFORM;
 		// Unknown/corrupted value -> fall back and rewrite so the DP self-heals.
 		try {
-			worldRef?.setDynamicProperty?.(UI_MODE_DP, UI_MODE_CHEST);
+			worldRef?.setDynamicProperty?.(UI_MODE_DP, UI_MODE_ACTIONFORM);
 		} catch (error) {
 			log.w("ui", "uiMode: cannot rewrite invalid DP", { raw: String(raw) });
 		}
-		return UI_MODE_CHEST;
+		return UI_MODE_ACTIONFORM;
 	} catch (error) {
 		log.w("ui", "uiMode: DP read failed", {});
-		return UI_MODE_CHEST;
+		return UI_MODE_ACTIONFORM;
 	}
 }
 

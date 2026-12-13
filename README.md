@@ -6,7 +6,7 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 |---|---|
 | **Phiên bản Behavior Pack** | `1.4.0` |
 | **Phiên bản Resource Pack** | `1.6.0` |
-| **Giao diện** | Chest UI (mặc định) hoặc ActionForm — đổi bằng `/scriptevent shopkeeper:ui <actionform\|chest\|status>` |
+| **Giao diện** | **ActionForm (mặc định)** hoặc Chest UI — đổi bằng `/scriptevent shopkeeper:ui <actionform\|chest\|status>` |
 | **Engine tối thiểu** | Minecraft Bedrock `1.26.32` |
 | **Script API** | `@minecraft/server` `2.9.0` (bản chính thức / stable), `@minecraft/server-ui` `2.1.0` |
 | **Ngôn ngữ giao diện** | 36 ngôn ngữ (`en_US`, `vi_VN`, `zh_CN`, `ja_JP`, `ko_KR`, `ru_RU`, …) |
@@ -32,7 +32,7 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 - **Kho bền vững (storage)** — directory lưu metadata theo `nameKey#box` (dimension, entity id, vị trí, primary, conflict), phân biệt `FOUND / EMPTY / UNAVAILABLE / CONFLICT`, chống tạo entity trùng khi chunk unload, merge duplicate an toàn theo đúng slot, migration cho world cũ. Xem thêm [Storage diagnostics](#storage--khôi-phục) trong Shop Manager.
 - **Quản trị (Shop Manager)** — thêm/xoá shop, cleanup storage, diagnostics & recovery, spawn egg NPC.
 - **Đa ngôn ngữ** — 36 file `.lang`, dễ thêm bản dịch mới.
-- **Hai giao diện trong một addon** — Chest UI (mặc định) và ActionForm; admin đổi lúc chơi, lựa chọn lưu trong Dynamic Property. Xem [Chuyển giao diện](#chuyển-giao-diện).
+- **Hai giao diện trong một addon** — **ActionForm (mặc định)** và Chest UI; admin đổi lúc chơi, lựa chọn lưu trong Dynamic Property. Xem [Chuyển giao diện](#chuyển-giao-diện).
 
 ---
 
@@ -223,12 +223,16 @@ Addon chứa **cả hai** giao diện trong cùng một BP/RP. Admin chọn giao
 | `/scriptevent shopkeeper:ui chest` | Chuyển về Chest UI. |
 | `/scriptevent shopkeeper:ui status` | Báo giao diện hiện tại, không thay đổi. |
 
-- **Mặc định**: `chest` (khớp hành vi gốc).
-- **Lưu**: Dynamic Property `shopkeeper:ui-mode` — giữ nguyên qua reload world / join lại. Giá trị lạ tự động đặt lại `chest`.
+- **Mặc định**: `actionform` **cho world chưa từng lưu DP**. World đã lưu `chest` hoặc `actionform` trước đó **giữ nguyên lựa chọn cũ** — nâng cấp addon không làm đổi giao diện đang dùng.
+- **Lưu**: Dynamic Property `shopkeeper:ui-mode` — giữ nguyên qua reload world / join lại. Giá trị lạ/corrupt tự động đặt lại `actionform`.
 - **Yêu cầu**: tag `admin`. Player thường bị từ chối; giá trị không phân biệt hoa/thường.
 - **Cheats tắt**: `/scriptevent` cần cheats. Dùng nút **"Giao diện"** trong form **Settings** của một trade (admin) — nút này gọi cùng hàm `setUiMode()` và cũng kiểm tra `admin`. Nút bấm chuyển đổi giữa hai chế độ.
 - Admin nhận thông báo chế độ khi join world và khi có admin khác đổi chế độ (`player.sendMessage`, không dùng title/actionbar).
 - Ở chế độ ActionForm, node Folder Set được hiển thị như thư mục thường và lore `UI: /scriptevent namespace:…` bị bỏ.
+
+### Tạo nhanh NPC trade
+
+`/scriptevent shopkeeper:spawn_trade_npc` (admin, **không cần argument**) — spawn NPC `minecraft:npc` ngay tại chân admin (toạ độ làm tròn tới tâm block) rồi mở ngay form setup shop: chọn loại **item / folder / folder set**, nhập tag. Form này chính là luồng dùng khi bấm Tool vào NPC, nên quy tắc tag (`^[a-zA-Z0-9_]+$`), giữ `shop_type` của shop có sẵn và cấu trúc root trade giữ nguyên. Nếu spawn thất bại (chunk/chặn…), addon gửi thông báo lỗi và **không mở form**. Lệnh scriptevent cần cheats; khi cheats tắt vẫn dùng Tool item như bình thường.
 
 ---
 

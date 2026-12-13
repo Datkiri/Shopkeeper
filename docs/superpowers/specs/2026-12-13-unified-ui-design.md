@@ -22,7 +22,7 @@ Goal: **one addon** that contains both UI implementations; an admin runs a singl
 **Goals**
 - One BP + one RP pair (one `.mcaddon` per Bedrock version from the existing `build/` pipeline).
 - `/scriptevent shopkeeper:ui <actionform|chest|status>` — admin only, case-insensitive value, persists in DP.
-- Default = `chest` (matches `origin/main` behaviour and README).
+- Default = `actionform` for worlds that never persisted `shopkeeper:ui-mode`; worlds with a saved valid mode keep their saved choice.
 - All business logic, DP schema, security fixes and per-version typeIds from `origin/main` stay **byte-identical in behaviour**. Only the presentation layer forks.
 
 **Non-goals**
@@ -55,7 +55,7 @@ Goal: **one addon** that contains both UI implementations; an admin runs a singl
 ### 4.1 New modules (under `Shopkeeper Behavior Pack/scripts/extensions/`)
 
 - **`uiMode.js`** — single source of truth:
-  - `getUiMode(world)` → `"chest" | "actionform"` (DP `shopkeeper:ui-mode`, default `"chest"`, unknown values fall back to `"chest"` and are rewritten).
+  - `getUiMode(world)` → `"chest" | "actionform"` (DP `shopkeeper:ui-mode`, default `"actionform"` for worlds without the DP, unknown values fall back to `"actionform"` and are rewritten).
   - `setUiMode(world, mode, player)` → validates `player.hasTag("admin")`, writes DP, returns a localised result.
   - `isActionFormMode(world)` convenience wrapper.
   - No event subscriptions here (kept in `main.js` alongside the other scriptevents).
@@ -103,7 +103,7 @@ Additional branches:
 1. `node --check` on every `.js` in both packs (source-truth, no bundler).
 2. Existing test suites (`npm test` / `tests/*.js`) must stay green with the new source.
 3. Simulator (`tools/form-preview`, source-truth VM) scenarios:
-   - default mode = chest: open shop → Chest UI screen renders.
+   - default mode = actionform (no saved DP): open shop → ActionForm screen renders.
    - `/scriptevent shopkeeper:ui actionform` by admin → DP written → reopen shop → ActionForm screen renders.
    - same command by non-admin → rejected, DP unchanged.
    - `status` → reports current mode without changing it.
