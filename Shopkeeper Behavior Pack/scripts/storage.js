@@ -49,6 +49,12 @@ class ItemStorage {
 		this.DP_CHUNK_CHARS = 8000;
 		this._dpGeneration = 0;
 		this._flushFailures = new Map();
+		/**
+		 * Khóa thao tác rút item theo "player|nameKey|slot". Chặn double-submit
+		 * (click 2 lần) và callback form cũ vẫn chạy sau khi form mới đã mở.
+		 * Mỗi khóa chỉ tồn tại trong một tick đồng bộ rồi được remove ở finally.
+		 */
+		this._withdrawLocks = new Set();
 		/** @type {Map<string,{dimId:string,entityId:string}>} Cache entity reference: key="nameKey#box" -> {dimId, entityId}. Tránh getEntities 3 dimension. */
 		this._entityCache = new Map();
 		/**
@@ -1489,6 +1495,138 @@ class ItemStorage {
 			return undefined;
 		} catch (_) {
 			return undefined;
+		}
+	}
+
+	/**
+	 * Giao dịch rút 1 slotstorage → inventory. TOÀN BỘ chạy đồng bộ trong 1 tick
+	 * và giữ khóa "player|nameKey|slot" suốt giao dịch (chống double-submit).
+	 *
+	 * Thứ tự an toàn chống nhân đôi:
+	 *  1. resolve phải FOUND + đúng 1 entity + container đọc được. Nếu
+	 *     UNAVAILABLE/CONFLICT ⇒ TỪ CHỐI, không đụng inventory/cache/DP.
+	 *  2. Đọc ItemStack thật từ container → escrow (clone).
+	 *  3. Xoá slot khỏi entity NGAY (chưa prune) → cập nhật RAM/live/DP.
+	 *  4. Gọi deliver(itemClone): caller addItem vào inventory và trả về
+	 *     leftover (ItemStack phần không thêm được) hoặc undefined.
+	 *  5. Tính phần ĐÃ thêm = escrow.amount - leftover.amount:
+	 *       - thêm hết (leftover rỗng)      → xong, prune box nếu rỗng.
+	 *       - thêm một phần                 → trả phần CÒN LẠI vào đúng slot cũ.
+	 *       - không thêm được (full)        → trả TOÀN BỘ escrow vào slot cũ.
+	 *     Không bao giờ có trạng thái "item vừa ở túi vừa ở kho".
+	 *
+	 * @param deliver (itemStack) => ItemStack|undefined  (leftover từ addItem)
+	 * @returns {{ok:boolean,status:string,reason:string|null,added:number,leftover:number}}
+	 */
+	withdraw(player, nameKey, slot, deliver) {
+		const lockKey = (player && player.id ? player.id : "?") + "|" + nameKey + "|" + slot;
+		if (this._withdrawLocks.has(lockKey)) {
+			return { ok: false, status: "BUSY", reason: "operation-in-progress", added: 0, leftover: 0 };
+		}
+		this._withdrawLocks.add(lockKey);
+		try {
+			const { box, local } = this._compute(slot);
+			const status = this.resolve(nameKey, box, player);
+			if (status.status === this.STATUS.UNAVAILABLE || status.status === this.STATUS.CONFLICT || status.entities.length > 1) {
+				log.w("entity", "withdraw refused: storage not readable", {
+					shop: nameKey, box, slot, status: status.status, reason: status.reason,
+				});
+				return { ok: false, status: status.status, reason: status.reason || "storage-unavailable", added: 0, leftover: 0 };
+			}
+			if (status.status !== this.STATUS.FOUND || !status.entity) {
+				return { ok: false, status: this.STATUS.EMPTY, reason: "empty", added: 0, leftover: 0 };
+			}
+
+			const entity = status.entity;
+			const container = this._getContainer(entity);
+			if (!container) return { ok: false, status: this.STATUS.UNAVAILABLE, reason: "container-unavailable", added: 0, leftover: 0 };
+
+			let escrow;
+			try {
+				const source = container.getItem(local);
+				if (!source) {
+					this._setLive(nameKey, slot, null);
+					return { ok: false, status: this.STATUS.EMPTY, reason: "empty", added: 0, leftover: 0 };
+				}
+				escrow = source.clone();
+			} catch (e) {
+				log.err("disk", e, { action: "withdraw.read", shop: nameKey, slot });
+				return { ok: false, status: this.STATUS.UNAVAILABLE, reason: "read-failed", added: 0, leftover: 0 };
+			}
+
+			const expected = escrow.amount > 0 ? escrow.amount : 1;
+			// 3) Xoá khỏi entity TRƯỚC khi giao item cho inventory. Chưa prune —
+			//    prune chỉ sau khi biết delivery thành công (tránh khoảng trống rollback).
+			try {
+				container.setItem(local, undefined);
+				this._ramSetSlot(nameKey, slot, null);
+				this._setLive(nameKey, slot, null);
+				deleteShulkerCache(nameKey, slot);
+				this.markStorageDirty();
+			} catch (e) {
+				log.err("disk", e, { action: "withdraw.remove", shop: nameKey, slot });
+				return { ok: false, status: "ERROR", reason: "remove-failed", added: 0, leftover: 0 };
+			}
+
+			// 4) Giao cho caller (inventory.addItem). Nếu ném lỗi → coi như không thêm được.
+			let added = 0;
+			let left;
+			try {
+				left = (typeof deliver === "function") ? deliver(escrow.clone()) : undefined;
+				const leftAmount = (left && typeof left.amount === "number" && left.amount > 0) ? left.amount : 0;
+				added = Math.max(0, expected - leftAmount);
+			} catch (e) {
+				log.err("flow", e, { action: "withdraw.deliver", shop: nameKey, slot });
+				added = 0;
+				left = escrow.clone();
+			}
+
+			const settle = (restStack) => {
+				try {
+					const cont = this._getContainer(entity);
+					if (cont && restStack) {
+						cont.setItem(local, restStack);
+						this._ramSetSlot(nameKey, slot, restStack);
+						this._setLive(nameKey, slot, restStack);
+						this.markStorageDirty();
+					} else if (cont) {
+						this._ramSetSlot(nameKey, slot, null);
+						this._setLive(nameKey, slot, null);
+						this.markStorageDirty();
+					} else {
+						return false;
+					}
+					if (added > 0) {
+						try { if (this._getContainer(entity)) this._pruneBoxIfEmpty(nameKey, box, entity); } catch (_) {}
+					}
+					return true;
+				} catch (e) {
+					log.err("disk", e, { action: "withdraw.settle", shop: nameKey, slot });
+					return false;
+				}
+			};
+
+			if (added <= 0) {
+				// Không thêm được gì → trả TOÀN BỘ về slot cũ (fail-closed, không mất đồ).
+				settle(escrow);
+				log.flow("withdraw: full rollback", { shop: nameKey, slot, typeId: escrow.typeId });
+				return { ok: false, status: "FULL", reason: "inventory-full", added: 0, leftover: expected };
+			}
+
+			if (added < expected) {
+				// Thêm một phần → trả phần CÒN LẠI về đúng slot cũ.
+				let rest = null;
+				try { rest = escrow.clone(); rest.amount = expected - added; } catch (_) { rest = escrow.clone(); }
+				settle(rest);
+				log.flow("withdraw: partial", { shop: nameKey, slot, added, leftover: expected - added });
+				return { ok: true, status: this.STATUS.FOUND, reason: "partial", added, leftover: expected - added };
+			}
+
+			settle(null);
+			log.flow("withdraw: done", { shop: nameKey, slot, typeId: escrow.typeId, added });
+			return { ok: true, status: this.STATUS.FOUND, reason: null, added, leftover: 0 };
+		} finally {
+			this._withdrawLocks.delete(lockKey);
 		}
 	}
 

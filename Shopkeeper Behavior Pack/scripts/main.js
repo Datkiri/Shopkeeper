@@ -41,6 +41,24 @@ function _guardForm(promise, tag) {
 	return promise;
 }
 
+/**
+ * Operation lock theo (player, op) — chống double-submit / click liên tục trên
+ * các luồng CÓ THAY ĐỔI TÀI SẢN (mua, craft, nhận mailbox, rút kho). Khác với
+ * debounce UI chung, khóa này chỉ chặn cùng một thao tác tài sản của cùng 1
+ * player đang chạy; điều hướng form bình thường không bị ảnh hưởng.
+ */
+const _activeAssetOps = new Set();
+function _beginAssetOp(player, op) {
+	const key = (player && player.id ? player.id : "?") + "|" + op;
+	if (_activeAssetOps.has(key)) return false;
+	_activeAssetOps.add(key);
+	return true;
+}
+function _endAssetOp(player, op) {
+	const key = (player && player.id ? player.id : "?") + "|" + op;
+	_activeAssetOps.delete(key);
+}
+
 // Protect storage entities from any damage so they never disappear or get killed.
 mc.world.beforeEvents.entityHurt.subscribe((ev) => {
 	const hurt = ev.hurtEntity;
@@ -451,6 +469,12 @@ function isPlayerValid(p) {
 		const validity = p.isValid;
 		return typeof validity === "function" ? validity.call(p) === true : validity === true;
 	} catch (_) { return false; }
+}
+
+/** Re-check quyền admin TẠI THỜI ĐIỂM callback — không tin biến `admin` bắt lúc mở form. */
+function isAdminNow(player) {
+	try { return !!player && typeof player.hasTag === "function" && player.hasTag("admin") === true; }
+	catch (_) { return false; }
 }
 
 function saveTradeNode(name, link, modifier) {
@@ -3786,6 +3810,12 @@ function refundIngredients(player, inventory, ingredients, count) {
 }
 
 function craftOnce(player, storageName, sellItem, ingredients, inventory, rootName, tradeNode, link, expectedRate, expectedPolicy) {
+	if (!_beginAssetOp(player, "craft")) { sendTitle(player, "shopkeeper.mailbox.stopped"); return; }
+	try { return _craftOnceLocked(player, storageName, sellItem, ingredients, inventory, rootName, tradeNode, link, expectedRate, expectedPolicy); }
+	finally { _endAssetOp(player, "craft"); }
+}
+
+function _craftOnceLocked(player, storageName, sellItem, ingredients, inventory, rootName, tradeNode, link, expectedRate, expectedPolicy) {
 	const terms = freshPurchaseTerms(player, rootName, tradeNode, link);
 	if (!terms) { sendTitle(player, "shopkeeper.policy.blocked"); return; }
 	if (!samePurchaseTerms(sellItem, ingredients, terms) || (expectedRate !== undefined && terms.rate !== expectedRate) ||
@@ -4560,7 +4590,10 @@ function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
 		.body({ translate: "shopkeeper.manager.shop.details", with: [shop.name, shop.shopType, String(shop.childCount)] });
 
 	form.button({ translate: "shopkeeper.manager.open" });
-	form.button({ translate: "shopkeeper.manager.storage" });
+	// View Storage trực tiếp lấy item ra khỏi kho → CHỈ admin. Giữ chỗ bằng nút
+	// vô hiệu cho player thường để không làm xô lệch chỉ số các nút quản trị.
+	if (isAdmin) form.button({ translate: "shopkeeper.manager.storage" });
+	else form.button({ rawtext: [{ translate: "shopkeeper.manager.storage" }, { text: " §7(admin only)" }] });
 	if (isAdmin) {
 		form.button({ translate: "shopkeeper.manager.delete" });
 		form.button({ translate: "shopkeeper.policy.assign.shop" });
@@ -4590,6 +4623,8 @@ function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
 					}
 				});
 			} else if (choice === 1) {
+				// Re-check quyền tại thời điểm bấm: không tin biến isAdmin bắt lúc mở form.
+				if (!isAdminNow(player)) { sendTitle(player, "shopkeeper.policy.admin.required"); return; }
 				openStoragePage(player, shop.name, 0, "", returnTo);
 			} else if (choice === 2 && isAdmin) {
 				// Hard delete confirm
@@ -4600,6 +4635,7 @@ function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
 				confirm.button({ translate: "shopkeeper.cancel" });
 				mc.system.run(() => {
 					_guardForm(confirm.show(player).then(cres => {
+						if (!isAdminNow(player)) { sendTitle(player, "shopkeeper.policy.admin.required"); return; }
 						if (cres.selection === 0) {
 							deleteShop(player, shop.name, returnTo);
 						} else {
@@ -4610,6 +4646,7 @@ function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
 			} else if (choice === 3 && isAdmin) {
 				const root = loadTradeRoot(shop.name);
 				policySelectUi(player, policyStore, "shop", root?.shopPolicyId || "default", id => {
+					if (!isAdminNow(player)) { sendTitle(player, "shopkeeper.policy.admin.required"); return; }
 					const current = loadTradeRoot(shop.name);
 					if (!current) return;
 					const copy = JSON.parse(JSON.stringify(current));
@@ -4768,6 +4805,9 @@ function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(p
 
 function openStoragePage(player, storageName, page, searchKey, onBack = () => shopManagerUi(player)) {
 	log.open("openStoragePage", { player: player.name, storageName, page, searchKey });
+	// Kho chứa item gốc của mọi giao dịch → CHỈ admin được xem/rút. Kiểm tra
+	// cả ở entry lẫn trong callback (quyền có thể bị thu hồi lúc form đang mở).
+	if (!isAdminNow(player)) { sendTitle(player, "shopkeeper.policy.admin.required"); return; }
 	const all = storageReadForUi(player, storageName);
 	if (!all) return;
 	const contentSlots = [];
@@ -4866,15 +4906,31 @@ function openStoragePage(player, storageName, page, searchKey, onBack = () => sh
 			if (contentIndex === -1) return;
 			const data = filtered[page * pageSize + contentIndex];
 			if (!data) return;
-			const item = Storage.get(player, storageName, data.slot);
-			if (!item) return;
-			const inv = player.getComponent("minecraft:inventory").container;
-			const leftover = inv.addItem(item.clone());
-			if (leftover) {
-				sendTitle(player, "shopkeeper.inventory.full");
+			// Re-check quyền ngay trước thao tác rút item (defense in depth).
+			if (!isAdminNow(player)) { sendTitle(player, "shopkeeper.policy.admin.required"); return; }
+			if (!_beginAssetOp(player, "storage-take")) { sendTitle(player, "shopkeeper.mailbox.stopped"); return; }
+			let take;
+			try {
+				const inv = player.getComponent("minecraft:inventory")?.container;
+				// deliver = addItem vào túi; leftover trả về Storage.withdraw để nó settle
+				// (trả lại slot cũ nếu túi đầy / thêm một phần). Không còn dupe.
+				take = Storage.withdraw(player, storageName, data.slot, (itemToAdd) => {
+					if (!inv) return itemToAdd; // không có túi → coi như không nhận được, withdraw rollback
+					try { return inv.addItem(itemToAdd); } catch (_) { return itemToAdd; }
+				});
+			} finally {
+				_endAssetOp(player, "storage-take");
+			}
+			if (!take.ok) {
+				if (take.status === "UNAVAILABLE" || take.status === "CONFLICT" || take.status === "BUSY") {
+					storageStatusNotice(player, take.status, { shop: storageName, reason: take.reason });
+				} else if (take.status === "FULL") {
+					sendTitle(player, "shopkeeper.inventory.full");
+					openStoragePage(player, storageName, page, searchKey, onBack);
+				}
 				return;
 			}
-			if (!storageWriteForUi(player, storageName, data.slot, undefined).ok) return;
+			if (take.leftover > 0) sendTitle(player, "shopkeeper.inventory.full");
 			// For item-type (Vật phẩm) shops, after taking item to inventory, reopen the craft UI instead of storage list
 	// to keep separation from thư mục (folder) type.
 			const rootCheck = loadTradeRoot(storageName);
