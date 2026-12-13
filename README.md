@@ -57,17 +57,18 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 
 ## Nhiều bản Minecraft
 
-Script API của Bedrock **không có** hàm nào để đọc số phiên bản game tại runtime (`SystemInfo` chỉ có `memoryTier`). Vì vậy addon được phát hành thành **3 file riêng**, mỗi file nhúng đúng bảng `typeIds.js` (ánh xạ type ID → ID nội bộ để render item trong Chest UI) của bản Minecraft tương ứng:
+Script API của Bedrock **không có** hàm nào để đọc số phiên bản game tại runtime (`SystemInfo` chỉ có `memoryTier`). Vì vậy addon được phát hành thành **nhiều file riêng**, mỗi file nhúng đúng bảng `typeIds.js` (ánh xạ type ID → ID nội bộ để render item trong Chest UI) của bản Minecraft tương ứng:
 
 | File | Dành cho | typeIds gốc |
 |---|---|---|
 | `Shopkeeper-Bedrock-1.26.20.mcaddon` | Bedrock **1.26.20** | commit `24f76f7` |
 | `Shopkeeper-Bedrock-1.26.30.mcaddon` | Bedrock **1.26.30** | commit `b5397cd` |
 | `Shopkeeper-Bedrock-1.26.40.mcaddon` | Bedrock **1.26.40** | commit `115d95c` |
+| `Shopkeeper-Bedrock-1.26.50.mcaddon` | Bedrock **1.26.50** | fork `AdemonG1tHub/Chest-UI` commit `d2771a8` |
 
 Chọn đúng file theo phiên bản Bedrock đang chạy rồi import như hướng dẫn ở trên. Dùng nhầm bản vẫn chạy bình thường, nhưng một số item/block thêm mới có thể hiển thị sai icon trong Chest UI.
 
-> Cả 3 bản dùng chung manifest `min_engine_version = 1.26.32`; nếu máy bạn cũ hơn 1.26.32 hãy cập nhật Bedrock trước khi import.
+> Các bản dùng chung manifest `min_engine_version = 1.26.32`; nếu máy bạn cũ hơn 1.26.32 hãy cập nhật Bedrock trước khi import. Bản 1.26.50 bỏ các `*_double_slab` (Bedrock đã gỡ), nên bảng typeIds của bản này ít entry hơn nhưng vẫn đầy đủ item đang dùng.
 
 ---
 
@@ -253,7 +254,8 @@ Shopkeeper/
 ├── Shopkeeper Behavior Pack.mcaddon   # artifact mặc định
 ├── Shopkeeper-Bedrock-1.26.20.mcaddon  # bản cho Bedrock 1.26.20
 ├── Shopkeeper-Bedrock-1.26.30.mcaddon  # bản cho Bedrock 1.26.30
-└── Shopkeeper-Bedrock-1.26.40.mcaddon  # bản cho Bedrock 1.26.40
+├── Shopkeeper-Bedrock-1.26.40.mcaddon  # bản cho Bedrock 1.26.40
+└── Shopkeeper-Bedrock-1.26.50.mcaddon  # bản cho Bedrock 1.26.50 (typeIds từ fork)
 ```
 
 ---

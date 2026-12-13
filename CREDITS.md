@@ -31,6 +31,7 @@ Các file sau có nguồn gốc từ Chest UI và đã được điều chỉnh 
 | Bedrock 1.26.20 | `24f76f7` |
 | Bedrock 1.26.30 | `b5397cd` |
 | Bedrock 1.26.40 | `115d95c` |
+| Bedrock 1.26.50 | fork [`AdemonG1tHub/Chest-UI`](https://github.com/AdemonG1tHub/Chest-UI.git) commit `d2771a8` ("update typeids for v26.50") — **cảm ơn AdemonG1tHub** đã cập nhật bảng type ID cho bản 26.50. |
 
 Mỗi file `.mcaddon` trong mục Releases được đóng gói với `typeIds.js` của đúng bản tương ứng. Xem thêm trong [README](./README.md#nhiều-bản-minecraft).
 
