@@ -121,7 +121,7 @@ Tất cả lệnh dưới đây là **custom command** (`/…`) hoặc **scripte
 | | |
 |---|---|
 | **Mô tả** | Mở **Shop Manager** — xem và quản lý tất cả shop đã tạo. |
-| **Quyền** | `Any` để mở; các nút quản trị (xoá, policy, cleanup, diagnostics) chỉ hiện với player có tag `admin`. |
+| **Quyền** | `Admin` — chỉ player có quyền admin mới dùng được lệnh này (xem [Quyền admin](#quyền-admin-admin-tag)). |
 | **Cách dùng** | Gõ `/e:manager`, hoặc vào Tool Menu → **Shop Manager**. |
 | **Giao diện** | Chest 54 ô, mỗi trang 28 shop (4×7). Mỗi shop hiển thị loại: `[Item]` (emerald), `[Folder]` (chest), `[Folder Set]` (ender_chest) kèm NameKey, số con. |
 

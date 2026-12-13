@@ -4246,7 +4246,7 @@ mc.system.beforeEvents?.startup?.subscribe(init => {
 	init.customCommandRegistry.registerCommand({
 		name: "e:manager",
 		description: "Shop Manager - xem và quản lý tất cả shop đã tạo",
-		permissionLevel: mc.CommandPermissionLevel.Any,
+		permissionLevel: mc.CommandPermissionLevel.Admin,
 	}, (ctx) => {
 		const player = ctx.sourceEntity;
 		if (player instanceof mc.Player) {
