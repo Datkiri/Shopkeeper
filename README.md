@@ -59,18 +59,20 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 
 Script API của Bedrock **không có** hàm nào để đọc số phiên bản game tại runtime (`SystemInfo` chỉ có `memoryTier`). Vì vậy addon được phát hành thành **nhiều file riêng**, mỗi file nhúng đúng bảng `typeIds.js` (ánh xạ type ID → ID nội bộ để render item trong Chest UI) của bản Minecraft tương ứng:
 
-| File | Dành cho | typeIds gốc |
+> **Lưu ý về tên file:** số trong tên file (`1.26.20`, `1.26.30`, …) chỉ định **bảng typeIds** được nhúng (để icon đúng với registry của bản đó). Nó **không** phải engine tối thiểu. Tất cả 6 file đều dùng chung `min_engine_version = 1.26.32` vì Script API `@minecraft/server@2.9.0` yêu cầu engine đó. Nói cách khác: bạn cần Bedrock **≥ 1.26.32** để import bất kỳ file nào, kể cả file "1.26.20/1.26.30" — hai file này chỉ dành cho world đã ở engine ≥1.26.32 nhưng muốn giữ bảng icon cũ. Nếu máy bạn cũ hơn 1.26.32, hãy cập nhật Bedrock trước.
+
+| File | Bảng typeIds gốc | Dùng khi |
 |---|---|---|
-| `Shopkeeper-Bedrock-1.26.20.mcaddon` | Bedrock **1.26.20** | commit `24f76f7` |
-| `Shopkeeper-Bedrock-1.26.30.mcaddon` | Bedrock **1.26.30** | commit `b5397cd` |
-| `Shopkeeper-Bedrock-1.26.40.mcaddon` | Bedrock **1.26.40** | commit `115d95c` |
-| `Shopkeeper-Bedrock-1.26.50.mcaddon` | Bedrock **1.26.50** | fork `AdemonG1tHub/Chest-UI` commit `d2771a8` |
-| `Shopkeeper-Bedrock-1.26.60.mcaddon` | Bedrock **1.26.60** | **tự fork** — registry `minecraft-data/bedrock/1.26.60` |
-| `Shopkeeper-Bedrock-1.26.70.mcaddon` | Bedrock **1.26.70** | **tự fork** — registry `minecraft-data/bedrock/1.26.70` (branch `bedrock_1_26_70`) |
+| `Shopkeeper-Bedrock-1.26.20.mcaddon` | commit `24f76f7` | World ≥1.26.32, muốn icon theo registry 1.26.20 |
+| `Shopkeeper-Bedrock-1.26.30.mcaddon` | commit `b5397cd` | World ≥1.26.32, muốn icon theo registry 1.26.30 |
+| `Shopkeeper-Bedrock-1.26.40.mcaddon` | commit `115d95c` | Bedrock 1.26.40+ |
+| `Shopkeeper-Bedrock-1.26.50.mcaddon` | fork `AdemonG1tHub/Chest-UI` commit `d2771a8` | Bedrock 1.26.50+ |
+| `Shopkeeper-Bedrock-1.26.60.mcaddon` | **tự fork** — registry `minecraft-data/bedrock/1.26.60` | Bedrock 1.26.60+ |
+| `Shopkeeper-Bedrock-1.26.70.mcaddon` | **tự fork** — registry `minecraft-data/bedrock/1.26.70` (branch `bedrock_1_26_70`) | Bedrock 1.26.70+ |
 
 Chọn đúng file theo phiên bản Bedrock đang chạy rồi import như hướng dẫn ở trên. Dùng nhầm bản vẫn chạy bình thường, nhưng một số item/block thêm mới có thể hiển thị sai icon trong Chest UI.
 
-> Các bản dùng chung manifest `min_engine_version = 1.26.32`; nếu máy bạn cũ hơn 1.26.32 hãy cập nhật Bedrock trước khi import. Bản 1.26.50 bỏ các `*_double_slab` (Bedrock đã gỡ), nên bảng typeIds của bản này ít entry hơn nhưng vẫn đầy đủ item đang dùng.
+> Bản 1.26.50 bỏ các `*_double_slab` (Bedrock đã gỡ), nên bảng typeIds của bản này ít entry hơn nhưng vẫn đầy đủ item đang dùng.
 
 **Về 2 bản tự fork (1.26.60 / 1.26.70):** repo gốc và các fork của Chest UI **chưa có** typeIds cho 2 bản này. Mình tự sinh bảng ID từ dữ liệu registry Bedrock thật:
 - **Nguồn ID**: [`PrismarineJS/minecraft-data`](https://github.com/PrismarineJS/minecraft-data) — `data/bedrock/1.26.60/items.json` (2080 entry) và branch `bedrock_1_26_70` → `data/bedrock/1.26.70/items.json` (2109 entry). Đối chéo với [`NiclasOlofsson/MiNET`](https://github.com/NiclasOlofsson/MiNET) (BDS `items-runtime.json`, tag `v1.26.60.30`) — **97% entry khớp**, xác nhận ID đáng tin.
@@ -390,7 +392,25 @@ Storage dùng cơ chế **persistent directory** lưu trong Dynamic Property v�
 
 Điều này đảm bảo không có tình trạng "item vừa ở túi vừa lại ở kho" (dupe) ngay cả khi bước ghi/xoá bị lỗi giữa chừng.
 
+**Nếu bước settle/ghi phần dư thất bại:** addon **không** báo giao dịch thành công giả. Nó thử ghi lại qua `_writeSlot` (resolve lại, có thể spawn entity mới); nếu vẫn hỏng, vật phẩm được **drop tại chân player** để không bao giờ mất đồ, và trả trạng thái `ERROR` kèm thông báo cho player báo admin. Trường hợp giao một phần mà settle hỏng, phần đã vào túi vẫn giữ nguyên, phần dư đi theo cùng cơ chế dự phòng.
+
+**Mailbox nhận thưởng:** trạng thái `claiming` là khoá giao dịch tạm, **không phải trạng thái cuối**. Mọi nhánh (túi đầy, thêm một phần, `addItem` ném lỗi, spawn thưởng thất bại) đều đưa entry về `ready` và lưu lại số lượng còn dư. Khi script reload/crash giữa chừng, `Mailbox.recoverClaiming()` chạy lúc world load: item còn trong rương → mở lại `ready`; rương rỗng → xoá index cũ. Nhờ vậy item thưởng không bị kẹt ở `claiming` (vốn bị `claim`/`adminRemove`/`dropAdminReward` từ chối).
+
 **Khôi phục thủ công:** mở **Shop Manager → Storage diagnostics** (ô 53), chọn box cần xử lý. Addon chỉ thử lại khi player đứng gần vị trí đã lưu (bán kính ~160 block) và chunk đã load — không dùng ticking-area tự động cho mọi kho.
+
+---
+
+## Tests (regression)
+
+Bộ test chạy bằng Node, dùng mock `@minecraft/server` qua ESM loader và **import trực tiếp source thật** trong Behavior Pack (không copy, không test double cũ):
+
+```bash
+node tests/run-all.mjs
+```
+
+Bao gồm:
+- `mailbox-claiming.test.mjs` — 15 test: partial claim / túi đầy / addItem lỗi / spawn lỗi đều khôi phục `ready`; `recoverClaiming()` xử lý entry `claiming` sau reload.
+- `storage-settle.test.mjs` — 9 test: baseline withdraw, rollback túi đầy, và các nhánh `settle()` thất bại (không báo `ok` giả, item không mất).
 
 ---
 

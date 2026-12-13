@@ -89,6 +89,10 @@ const queueShopBoot = () => {
 		catch (e) { log.err("mig", e, { action: "migrateLocalizationKeyOnce" }); }
 		try { migrateTradePolicies(); }
 		catch (e) { log.err("mig", e, { action: "migrateTradePolicies" }); }
+		// Reconcile mailbox entries left in `claiming` by an interrupted claim
+		// (script reload / crash). Physical slot is the source of truth.
+		try { if (typeof Mailbox.recoverClaiming === "function") Mailbox.recoverClaiming(); }
+		catch (e) { log.err("flow", e, { action: "recoverClaiming" }); }
 	}, 20);
 };
 if (mc.world.afterEvents.worldLoad?.subscribe) mc.world.afterEvents.worldLoad.subscribe(queueShopBoot);
@@ -4927,6 +4931,16 @@ function openStoragePage(player, storageName, page, searchKey, onBack = () => sh
 					storageStatusNotice(player, take.status, { shop: storageName, reason: take.reason });
 				} else if (take.status === "FULL") {
 					sendTitle(player, "shopkeeper.inventory.full");
+					openStoragePage(player, storageName, page, searchKey, onBack);
+				} else if (take.status === "ERROR") {
+					// Rollback/settle thất bại. Không báo ok: true giả. Nếu item đã
+					// drop tại chân player thì nói rõ để họ nhặt; ngược lại báo admin.
+					const dropped = String(take.reason || "").includes("dropped-at-feet");
+					const detail = dropped
+						? "Không ghi lại được vào kho; vật phẩm đã rơi tại chân bạn. Vui lòng nhặt và báo admin."
+						: "Giao dịch bị gián đoạn. Vui lòng báo admin để kiểm tra kho.";
+					try { player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { text: " §c" + detail }] }); } catch (_) {}
+					log.err("flow", new Error("withdraw settle/rollback failed"), { shop: storageName, reason: take.reason, added: take.added });
 					openStoragePage(player, storageName, page, searchKey, onBack);
 				}
 				return;

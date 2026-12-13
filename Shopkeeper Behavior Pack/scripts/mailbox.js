@@ -320,7 +320,32 @@ function inventoryHasOpenCapacity(inventory) {
   return false;
 }
 
+/**
+ * Persist a state transition for an entry. `claiming` is a transaction lock,
+ * never a terminal state: every exit path must settle it back to a stable
+ * state (previous state / "ready") or remove the entry after the physical
+ * item has actually left the mailbox entity.
+ */
+function settleState(ownerId, entryId, state, previewAmount) {
+  try {
+    const found = locate(ownerId, entryId);
+    if (!found || found.entry.state === "claiming" && state === undefined) return false;
+    if (state === undefined) {
+      delete found.box.entries[found.slot];
+      writeSlot(ownerId, found.number, found.box, found.slot);
+      found.owner.count = Math.max(0, found.owner.count - 1);
+      write(ownerKey(ownerId), found.owner);
+      return true;
+    }
+    found.entry.state = state;
+    if (typeof previewAmount === "number" && found.entry.preview) found.entry.preview.amount = previewAmount;
+    writeSlot(ownerId, found.number, found.box, found.slot);
+    return true;
+  } catch (_) { return false; }
+}
+
 function deliverToInventory(recipient, ownerId, entryId, readyOnly) {
+  const release = (state, previewAmount) => settleState(ownerId, entryId, state, previewAmount);
   try {
     const found = locate(ownerId, entryId);
     if (!found) return { ok: false, error: "missing" };
@@ -329,32 +354,98 @@ function deliverToInventory(recipient, ownerId, entryId, readyOnly) {
     const source = entity?.getComponent("minecraft:inventory")?.container;
     if (!source) return { ok: false, error: "unavailable", location: found.box.location };
     const item = source.getItem(found.slot);
-    if (!item) { removeEntry(ownerId, entryId); return { ok: false, error: "missing" }; }
+    // Physical item missing = nothing to deliver; drop the stale index entry.
+    if (!item) {
+      removeEntry(ownerId, entryId);
+      return { ok: false, error: "missing" };
+    }
     const inventory = recipient.getComponent("minecraft:inventory")?.container;
     if (!inventory) return { ok: false, error: "unavailable" };
     if (!fits(inventory, item)) return { ok: false, error: "full" };
 
+    // Claiming = transaction lock. Remember the stable state to restore on
+    // every non-success path (partial / full / error).
     const previousState = found.entry.state;
     found.entry.state = "claiming";
     writeSlot(ownerId, found.number, found.box, found.slot);
-    const rest = inventory.addItem(item.clone());
+
+    let rest;
+    try {
+      rest = inventory.addItem(item.clone());
+    } catch (error) {
+      // addItem threw: physical source slot is untouched, re-arm the entry so
+      // the player is not locked out of their own reward.
+      release(previousState);
+      return { ok: false, error: "write", detail: String(error) };
+    }
     if (rest?.amount === item.amount) {
-      found.entry.state = previousState;
-      writeSlot(ownerId, found.number, found.box, found.slot);
+      // Nothing was added: physical item still in source, restore stable state.
+      release(previousState);
       return { ok: false, error: "full" };
     }
     if (rest) {
+      // Partial: the remainder was written back to the source slot. Restore
+      // the state as well, otherwise this entry is stuck in `claiming`
+      // forever (claim/adminRemove/dropAdminReward all require `ready`).
       source.setItem(found.slot, rest);
-      found.entry.preview.amount = rest.amount;
-      writeSlot(ownerId, found.number, found.box, found.slot);
+      release(previousState, rest.amount); // persist remainder amount with the unlocked state
       return { ok: false, error: "partial" };
     }
+    // Full delivery: physical item has left the source slot, so it is safe
+    // to remove the index entry. If cleanup fails, leave `claiming` and let
+    // the boot-time recovery reconcile it against the empty physical slot.
     source.setItem(found.slot, undefined);
     const cleaned = removeEntry(ownerId, entryId);
     return cleaned.ok ? { ok: true, item } : { ok: false, error: "index" };
   } catch (_) {
+    // Unknown failure: re-arm to `ready` (physical item still in source in all
+    // paths above except after the final setItem, which removeEntry handles).
+    release("ready");
     return { ok: false, error: "write" };
   }
+}
+
+/**
+ * Reconcile entries left in `claiming` by an interrupted transaction (script
+ * reload / crash between the lock write and delivery). The physical mailbox
+ * slot is the source of truth:
+ *   - item still present -> re-arm to `ready` (delivery never completed);
+ *   - slot empty         -> treat as delivered and drop the stale index.
+ * Runs once on world boot; safe to call at any time.
+ */
+function recoverClaiming() {
+  let rearmed = 0, removed = 0, failed = 0;
+  try {
+    const owners = listOwners();
+    for (const owner of owners) {
+      const ownerId = owner.id;
+      let entries;
+      try { entries = allEntries(ownerId, true).entries; } catch (_) { continue; }
+      for (const entry of entries) {
+        if (entry.state !== "claiming") continue;
+        try {
+          const found = locate(ownerId, entry.id);
+          const entity = found && findEntity(ownerId, found.number, found.box);
+          const container = entity?.getComponent("minecraft:inventory")?.container;
+          if (!found || !container) { failed++; continue; } // unloaded box: retry next boot
+          const item = container.getItem(found.slot);
+          if (item) {
+            found.entry.preview = preview(item);
+            found.entry.state = "ready";
+            writeSlot(ownerId, found.number, found.box, found.slot);
+            rearmed++;
+          } else {
+            removeEntry(ownerId, entry.id);
+            removed++;
+          }
+        } catch (_) { failed++; }
+      }
+    }
+    if (rearmed || removed || failed) {
+      console.warn(`[Shopkeeper] mailbox claim recovery: rearmed=${rearmed} removed=${removed} failed=${failed}`);
+    }
+  } catch (_) {}
+  return { rearmed, removed, failed };
 }
 
 function claim(player, entryId) {
@@ -421,15 +512,22 @@ function dropAdminReward(admin, entryId) {
     if (!source) return { ok: false, error: "unavailable", location: found.box.location };
     const item = source.getItem(found.slot);
     if (!item) return { ok: false, error: "missing" };
+    const previousState = found.entry.state;
     found.entry.state = "claiming";
     writeSlot(ownerId, found.number, found.box, found.slot);
-    admin.dimension.spawnItem(item.clone(), admin.location);
+    try {
+      admin.dimension.spawnItem(item.clone(), admin.location);
+    } catch (_) {
+      settleState(ownerId, entryId, previousState);
+      return { ok: false, error: "spawn-failed" };
+    }
     source.setItem(found.slot, undefined);
     const removed = removeEntry(ownerId, entryId);
     return removed.ok ? { ok: true, item } : removed;
   } catch (_) {
+    settleState(ownerId, entryId, "ready");
     return { ok: false, error: "write" };
   }
 }
 
-export const Mailbox = { touch, markLeft, unread, reserve, reserveFor, activate, activateFor, cancel, cancelFor, list, listOwner, listOwners, readItem, claim, claimMany, adminRemove, dropAdminReward };
+export const Mailbox = { touch, markLeft, unread, reserve, reserveFor, activate, activateFor, cancel, cancelFor, list, listOwner, listOwners, readItem, claim, claimMany, adminRemove, dropAdminReward, recoverClaiming };
