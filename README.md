@@ -77,6 +77,26 @@ Chọn đúng file theo phiên bản Bedrock đang chạy rồi import như hư�
 - Map **aux** (`typeIdToDataId`) giữ nguyên từ bản 26.50 (bảng này ổn định qua các bản).
 - File kết quả lưu tại `build/typeids/typeIds-1.26.{60,70}.js` để build lại. Có block mới như `disc_press`, `ice_crystal`, `icicle` (26.60) và `brittle_ice`, `calcite_*`, `packed_ice_bricks`, `snow_bricks`, `chiseled_soulshale` (26.70).
 
+### Vì sao icon bị lệch khi cài thêm add-on (cơ chế ID/aux)
+
+Chest UI không truyền tên item vào form mà truyền **một con số duy nhất**: `finalID = itemID × 65536 + aux`. UI tách lại: phần nguyên là *numeric texture ID* để `beacon.item_renderer` vẽ icon, phần dư là **aux (data value)** để chọn biến thể (màu giường, cờ, thuốc…). Bảng `typeIds.js` ánh xạ `minecraft:<item> → itemID` và `→ itemID + aux/65536`.
+
+Bedrock gán texture ID **động**. Khi bạn cài add-on có custom item, các item đó được chèn vào danh sách ID từ ngưỡng **850** (bản 1.26.x; trước đây là 256), đẩy mọi vanilla item có ID ≥ 850 lên đúng bằng số item custom. **Block dùng ID âm nên không bị dịch.** Đây là lý do icon (đặc biệt là spears, bundles, apple, end crystal…) bị lệch sau khi cài thêm add-on — không phải lỗi bảng typeIds.
+
+Addon xử lý thế nào (`scripts/extensions/itemIdConfig.js`):
+- Item có ID **< 850** (gồm cả block ID âm và item vanilla cũ như giường/cờ/thuốc) → **giữ nguyên**, không cộng offset.
+- Item có ID **≥ 850** → cộng thêm `offset = số custom item`.
+- `offset` tự động đếm qua `ItemTypes.getAll()`/`BlockTypes.getAll()` lúc world load; nếu add-on khác giấu item khỏi creative khiến detect sai, admin có thể đặt thủ công.
+
+**Override thủ công (admin):**
+```
+/scriptevent ecraft:custom_item_offset <số custom item>
+/scriptevent ecraft:custom_item_offset 0      # xóa override, về auto-detect
+```
+Ví dụ world có 4 custom item (kể cả item ẩn) → `/scriptevent ecraft:custom_item_offset 4`. Giá trị lưu trong DP `db:chestui-custom-item-offset`.
+
+> **Giới hạn:** Script API Bedrock **không có** hàm đọc numeric texture ID lúc runtime, nên đây là ước lượng bằng số lượng custom item. Nếu icon vẫn lệch dù đã đúng số, dùng add-on [Texture Debug](https://github.com/world-class-engineers/mcbe-texture-debug) để tra cứu ID thực trong world của bạn rồi chỉnh bảng typeIds cho đúng bản. Đây là vấn đề chung của cộng đồng Chest UI ([issue #53](https://github.com/Herobrine643928/Chest-UI/issues/53), [#55](https://github.com/Herobrine643928/Chest-UI/issues/55)).
+
 ---
 
 ## Hướng dẫn sử dụng

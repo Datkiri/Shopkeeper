@@ -1,6 +1,7 @@
 import * as mc from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 import { ChestFormData } from "./extensions/forms";
+import { setManualOffsetOverride, clearManualOffsetOverride, getTotalCustomItemOffset } from "./extensions/itemIdConfig.js";
 import Storage from "./storage.js";
 import { createTradeStore } from "./tradeStore.js";
 import { Mailbox } from "./mailbox.js";
@@ -5038,6 +5039,32 @@ function editFolderProperties(player, rootName, link) {
 			folderUi(player, rootName, link);
 		}), "editFolderProperties");
 }
+
+// Admin đặt thủ công số custom item để chỉnh texture ID (khi auto-detect sai do addon khác).
+// Dùng: /scriptevent ecraft:custom_item_offset <count>   (0 = xóa override)
+mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
+	if (ev.id !== "ecraft:custom_item_offset") return;
+	const player = ev.sourceEntity;
+	if (!player || player.typeId !== "minecraft:player" || !isAdminNow(player)) return;
+	const raw = (ev.message ?? "").trim();
+	mc.system.run(() => {
+		if (raw === "" || raw === "0" || raw.toLowerCase() === "auto") {
+			clearManualOffsetOverride();
+			player.sendMessage(`§a[Shopkeeper] Đặt lại offset custom item = auto (${getTotalCustomItemOffset(0)}).`);
+			return;
+		}
+		if (!/^\d+$/.test(raw)) {
+			player.sendMessage("§c[Shopkeeper] Dùng: /scriptevent ecraft:custom_item_offset <số hoặc 0>");
+			return;
+		}
+		const n = Number(raw);
+		if (setManualOffsetOverride(n)) {
+			player.sendMessage(`§a[Shopkeeper] Offset custom item = ${n}. ID >= 850 sẽ được cộng ${n}.`);
+		} else {
+			player.sendMessage("§c[Shopkeeper] Không thể lưu offset.");
+		}
+	});
+});
 
 mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 	if (!ev.id.startsWith("namespace:")) return;

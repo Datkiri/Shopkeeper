@@ -37,6 +37,10 @@ Các file sau có nguồn gốc từ Chest UI và đã được điều chỉnh 
 
 > Repo gốc và các fork công khai của Chest UI **chưa có** bảng type ID cho 26.60/26.70. Hai bản này được tự sinh từ registry Bedrock thật (PrismarineJS, giấy phép MIT), map aux vẫn giữ từ bản 26.50 của Chest UI (CC BY 4.0). File sinh ra nằm trong `build/typeids/`. **Cảm ơn PrismarineJS và NiclasOlofsson** đã cung cấp dữ liệu registry mở.
 
+### Cơ chế ID/aux khi cài nhiều add-on
+
+Logic offset custom item (ngưỡng 850, admin override) được đối chiếu từ [issue #53/#55 của Chest UI](https://github.com/Herobrine643928/Chest-UI/issues/55) và add-on [Texture Debug](https://github.com/world-class-engineers/mcbe-texture-debug) của **world-class-engineers** (MIT) — công cụ đo runtime texture ID thực. **Cảm ơn world-class-engineers, joeskeen và cộng đồng Chest UI** đã tài liệu hoá cơ chế dịch ID.
+
 Mỗi file `.mcaddon` trong mục Releases được đóng gói với `typeIds.js` của đúng bản tương ứng. Xem thêm trong [README](./README.md#nhiều-bản-minecraft).
 
 ---

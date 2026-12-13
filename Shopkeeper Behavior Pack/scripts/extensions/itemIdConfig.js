@@ -1,110 +1,144 @@
 /**
  * Item ID Configuration & Management System
- * 
- * This system manages ID offsets for custom items without needing to modify modules that use the extension.
- * When adding custom items, simply update the count configuration here.
- * 
- * HOW TO USE:
- * 1. Count all your custom items
- * 2. Update the count in CUSTOM_ITEM_OFFSET
- * 3. All ID calculations will automatically adjust
+ *
+ * Chest UI render icon trong Action Form bằng số `itemID * 65536 + aux`.
+ * Phần nguyên là numeric texture ID của item, phần dư là data/aux value.
+ *
+ * Cơ chế dịch ID (đối chiếu issue Herobrine643928/Chest-UI #53/#55 và tool
+ * world-class-engineers/mcbe-texture-debug):
+ *   - Custom item do add-on thêm được chèn VÀO danh sách texture ID, bắt đầu
+ *     từ ngưỡng CUSTOM_ITEM_INSERT_THRESHOLD (Bedrock 1.26.x = 850, trước đây 256).
+ *   - Mọi vanilla item có ID >= ngưỡng bị đẩy lên đúng bằng số custom item.
+ *   - Block dùng ID âm (ổn định), KHÔNG bị dịch => không được cộng offset.
+ *   - Script API không có hàm đọc numeric ID runtime => ước lượng bằng số
+ *     custom item detect được, cho phép override thủ công qua Dynamic Property.
  */
 
-/**
- * Tracking for added custom items
- * Format: { version: { count: number of custom items } }
- */
+import { world } from "@minecraft/server";
 import { log } from "../logger.js";
 
+/** Bedrock 1.26.x chèn custom item từ ID 850 (trước đây là 256). */
+export const CUSTOM_ITEM_INSERT_THRESHOLD = 850;
+
+/** DP cho phép admin override số custom item nếu auto-detect sai. */
+export const CUSTOM_OFFSET_DP = "db:chestui-custom-item-offset";
+
+/**
+ * Tracking thủ công (giữ lại để tương thích, ưu tiên thấp nhất).
+ * Format: { version: { count: number of custom items } }
+ */
 export const CUSTOM_ITEM_OFFSET = {
-	// When adding custom items, update the count in current version
-	// Or create a new version for better tracking
 	v1: {
-		count: 0, // <-- Update this number when adding custom items
+		count: 0, // <-- Cập nhật khi thêm custom item (nếu không dùng auto-detect)
 		timestamp: Date.now(),
-		description: 'Initial version without custom items'
+		description: 'Initial version without custom items',
 	},
-	// v2: { 
-	// 	count: 10, 
-	// 	timestamp: Date.now(),
-	// 	description: 'Added 10 custom items (diamond_gun, emerald_sword, etc)'
-	// },
 };
 
 /**
- * Get the total offset ID from all registered custom items
- * @returns {number} Total offset for ID calculation
+ * Đọc override từ Dynamic Property. Trả null nếu chưa đặt / không hợp lệ.
+ * @returns {number|null}
  */
-export function getTotalCustomItemOffset() {
-	return Object.values(CUSTOM_ITEM_OFFSET).reduce((sum, version) => sum + version.count, 0);
+export function getManualOffsetOverride() {
+	try {
+		const raw = world.getDynamicProperty(CUSTOM_OFFSET_DP);
+		if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+		if (typeof raw === "string" && raw.trim() !== "") {
+			const n = Number(raw);
+			if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+		}
+	} catch (_) { /* DP chưa sẵn sàng */ }
+	return null;
 }
 
 /**
- * Safely calculate ID by considering custom item offset
- * @param {number|undefined} ID - ID from typeIdToID or typeIdToDataId
- * @param {number} number_of_custom_items - Number of custom items (fallback)
- * @returns {number|undefined} Offset ID or undefined if ID is invalid
+ * Ghi override số custom item.
+ * @param {number} count
+ * @returns {boolean}
  */
-export function calculateSafeItemID(ID, number_of_custom_items) {
-	if (ID === undefined) return undefined;
-
-	// Use tracking offset if available, fallback to parameter
-	const totalOffset = getTotalCustomItemOffset();
-	const offset = totalOffset > 0 ? totalOffset : number_of_custom_items;
-
-	// Vanilla items (ID < 256) do not need offset
-	// Custom items (ID >= 256) get offset
-	if (ID < 256) {
-		return ID;
+export function setManualOffsetOverride(count) {
+	if (!Number.isFinite(count) || count < 0) return false;
+	try {
+		world.setDynamicProperty(CUSTOM_OFFSET_DP, Math.floor(count));
+		return true;
+	} catch (e) {
+		log.err("flow", e, { action: "setManualOffsetOverride" });
+		return false;
 	}
+}
 
-	return ID + offset;
+/** Xóa override, quay lại auto-detect. */
+export function clearManualOffsetOverride() {
+	try { world.setDynamicProperty(CUSTOM_OFFSET_DP, undefined); return true; }
+	catch (_) { return false; }
 }
 
 /**
- * Calculate final texture ID for ChestUI with offset
- * @param {number} ID - ID from typeIdToID or typeIdToDataId
- * @param {number} number_of_custom_items - Number of custom items (fallback)
- * @param {boolean} enchanted - Whether the item is enchanted
- * @returns {number} Final texture ID for form button
+ * Tổng offset từ mọi nguồn.
+ * Ưu tiên: DP override (admin) > config tĩnh > auto-detect (runtime).
+ * @param {number} [detectedCount]
+ * @returns {number}
  */
-export function calculateFinalTextureID(ID, number_of_custom_items, enchanted = false) {
-	if (ID === undefined) return undefined;
+export function getTotalCustomItemOffset(detectedCount = 0) {
+	const override = getManualOffsetOverride();
+	if (override !== null) return override;
+	const configured = Object.values(CUSTOM_ITEM_OFFSET).reduce((sum, v) => sum + (v.count || 0), 0);
+	if (configured > 0) return configured;
+	return Math.max(0, Math.floor(detectedCount || 0));
+}
 
-	const totalOffset = getTotalCustomItemOffset();
-	const offset = totalOffset > 0 ? totalOffset : number_of_custom_items;
-	const safeID = ID < 256 ? ID : (ID + offset);
+/** Alias giữ tương thích với caller cũ. */
+export function getTotalCustomItemOffsetLegacy() {
+	return getTotalCustomItemOffset(0);
+}
 
+/**
+ * Áp offset đúng cho numeric ID.
+ *   ID < 0                        -> giữ nguyên (block, ổn định)
+ *   0 <= ID < 850                 -> giữ nguyên (vanilla item cũ)
+ *   ID >= 850                     -> + offset (vùng bị custom item đẩy)
+ * @param {number|undefined} ID
+ * @param {number} [detectedCount]
+ * @returns {number|undefined}
+ */
+export function calculateSafeItemID(ID, detectedCount = 0) {
+	if (ID === undefined || !Number.isFinite(ID)) return undefined;
+	if (ID < CUSTOM_ITEM_INSERT_THRESHOLD) return ID;
+	return ID + getTotalCustomItemOffset(detectedCount);
+}
+
+/**
+ * Final texture ID cho form button: itemID*65536 + aux + cờ enchant.
+ * @param {number|undefined} ID
+ * @param {number} [detectedCount]
+ * @param {boolean} [enchanted]
+ */
+export function calculateFinalTextureID(ID, detectedCount = 0, enchanted = false) {
+	const safeID = calculateSafeItemID(ID, detectedCount);
+	if (safeID === undefined) return undefined;
 	return (safeID * 65536) + (enchanted ? 32768 : 0);
 }
 
-/**
- * Validate and log current offset state
- * Use this for debugging when adding custom items
- */
-export function logOffsetState() {
-	const totalOffset = getTotalCustomItemOffset();
-	log.i("flow", "itemIdConfig offset", { totalOffset, history: CUSTOM_ITEM_OFFSET });
-	return totalOffset;
+/** Log trạng thái offset (debug). */
+export function logOffsetState(detectedCount = 0) {
+	const override = getManualOffsetOverride();
+	const total = getTotalCustomItemOffset(detectedCount);
+	const source = override !== null ? 'dp-override'
+		: (Object.values(CUSTOM_ITEM_OFFSET).some(v => v.count > 0) ? 'static-config' : 'runtime-detect');
+	log.i('flow', 'itemIdConfig offset', {
+		totalOffset: total, source, detectedCount, threshold: CUSTOM_ITEM_INSERT_THRESHOLD,
+		history: CUSTOM_ITEM_OFFSET,
+	});
+	return total;
 }
 
-/**
- * GUIDE FOR ADDING NEW CUSTOM ITEMS:
- * 
- * 1. Count the total number of your custom items
- * 2. Update CUSTOM_ITEM_OFFSET in this file:
- *    - Increment the count in the current version
- *    - Or create a new version for detailed tracking
- * 3. All modules using ChestFormData will automatically adapt
- * 
- * EXAMPLE:
- * 
- * // Before adding custom items
- * v1: { count: 0, ... }
- * 
- * // After adding 5 custom items
- * v1: { count: 5, ... }
- * 
- * // Or with new version for better organization
- * v2: { count: 5, description: 'Added 5 custom items' }
+/*
+ * HƯỚNG DẪN:
+ * 1. Mặc định addon tự đếm custom item lúc runtime và cộng offset cho ID >= 850.
+ * 2. Nếu world có add-on khác làm detect sai (item ẩn/khóa creative), admin đặt
+ *    thủ công: /scriptevent ecraft:custom_item_offset <tong_so_custom_item>
+ *    (0 = xóa override, quay lại auto-detect).
+ * 3. Script API không đọc được numeric texture ID runtime — nếu icon vẫn lệch,
+ *    dùng add-on Texture Debug để tra cứu ID thực trong world cụ thể rồi cập
+ *    nhật typeIds.js cho đúng bản.
  */

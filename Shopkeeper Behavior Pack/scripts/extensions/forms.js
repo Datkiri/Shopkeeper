@@ -1,7 +1,7 @@
 import { ActionFormData } from '@minecraft/server-ui';
 import { custom_content, custom_content_keys, inventory_enabled, number_of_custom_items, CHEST_UI_SIZES } from './constants.js';
 import { typeIdToDataId, typeIdToID } from './typeIds.js';
-import { getTotalCustomItemOffset } from './itemIdConfig.js';
+import { calculateSafeItemID, calculateFinalTextureID } from './itemIdConfig.js';
 
 function getDisplayTexture(texture) {
 	if (custom_content_keys.has(texture)) {
@@ -595,8 +595,7 @@ class ChestFormData {
 		if (ID === undefined) {
 			this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [buttonRawtext, targetTexture]);
 		} else {
-			const totalOffset = getTotalCustomItemOffset() || number_of_custom_items;
-			const safeID = ID + (ID < 256 ? 0 : totalOffset);
+			const safeID = calculateSafeItemID(ID, number_of_custom_items);
 			this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [
 				buttonRawtext,
 				(safeID * 65536) + (enchanted ? 32768 : 0)
@@ -606,7 +605,6 @@ class ChestFormData {
 	}
 
 	pattern(pattern, key) {
-		const totalOffset = getTotalCustomItemOffset() || number_of_custom_items;
 		for (let i = 0; i < pattern.length; i++) {
 			const row = pattern[i];
 			for (let j = 0; j < row.length; j++) {
@@ -632,7 +630,7 @@ class ChestFormData {
 				if (ID === undefined) {
 					this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [buttonRawtext, targetTexture]);
 				} else {
-					const safeID = ID + (ID < 256 ? 0 : totalOffset);
+					const safeID = calculateSafeItemID(ID, number_of_custom_items);
 					this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [
 						buttonRawtext,
 						(safeID * 65536) + (enchanted ? 32768 : 0)
@@ -649,7 +647,6 @@ class ChestFormData {
 			form.button(button[0], button[1]?.toString());
 		});
 		if (!inventory_enabled) return form.show(player);
-		const totalOffset = getTotalCustomItemOffset() || number_of_custom_items;
 		const container = player.getComponent('inventory').container;
 
 		const inventorySlotMap = new Map();
@@ -760,7 +757,7 @@ class ChestFormData {
 				}
 			}
 
-			const finalID = ID === undefined ? targetTexture : ((ID + (ID < 256 ? 0 : totalOffset)) * 65536) + (hasEnchantments ? 32768 : 0);
+			const finalID = calculateFinalTextureID(ID, number_of_custom_items, hasEnchantments) ?? targetTexture;
 			form.button(buttonRawtext, finalID.toString());
 		}
 
@@ -814,8 +811,7 @@ class FurnaceFormData {
 		if (ID === undefined) {
 			this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [buttonRawtext, targetTexture]);
 		} else {
-			const totalOffset = getTotalCustomItemOffset() || number_of_custom_items;
-			const safeID = ID + (ID < 256 ? 0 : totalOffset);
+			const safeID = calculateSafeItemID(ID, number_of_custom_items);
 			this.#buttonArray.splice(Math.max(0, Math.min(slot, this.slotCount - 1)), 1, [
 				buttonRawtext,
 				(safeID * 65536) + (enchanted ? 32768 : 0)
@@ -829,7 +825,6 @@ class FurnaceFormData {
 			form.button(button[0], button[1]?.toString());
 		});
 		if (!inventory_enabled) return form.show(player);
-		const totalOffset = getTotalCustomItemOffset() || number_of_custom_items;
 		/** @type {Container} */
 		const container = player.getComponent('inventory').container;
 
@@ -874,7 +869,7 @@ class FurnaceFormData {
 				buttonRawtext.rawtext.push({ text: '\n' + line });
 			}
 
-			const finalID = ID === undefined ? targetTexture : ((ID + (ID < 256 ? 0 : totalOffset)) * 65536) + (hasEnchantments ? 32768 : 0);
+			const finalID = calculateFinalTextureID(ID, number_of_custom_items, hasEnchantments) ?? targetTexture;
 			form.button(buttonRawtext, finalID.toString());
 		}
 
