@@ -32,7 +32,8 @@ export function getUiMode(worldRef) {
 	try {
 		const raw = worldRef?.getDynamicProperty?.(UI_MODE_DP);
 		if (raw === UI_MODE_ACTIONFORM) return UI_MODE_ACTIONFORM;
-		if (raw === UI_MODE_CHEST || raw === undefined || raw === null) return UI_MODE_ACTIONFORM;
+		if (raw === UI_MODE_CHEST) return UI_MODE_CHEST;
+		if (raw === undefined || raw === null) return UI_MODE_ACTIONFORM;
 		// Unknown/corrupted value -> fall back and rewrite so the DP self-heals.
 		try {
 			worldRef?.setDynamicProperty?.(UI_MODE_DP, UI_MODE_ACTIONFORM);
