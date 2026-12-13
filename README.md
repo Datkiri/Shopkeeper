@@ -63,12 +63,12 @@ Script API của Bedrock **không có** hàm nào để đọc số phiên bản
 
 | File | Dành cho | typeIds gốc |
 |---|---|---|
-| `Shopkeeper-Bedrock-1.26.20.mcaddon` | Bedrock **1.26.20** | commit `24f76f7` |
-| `Shopkeeper-Bedrock-1.26.30.mcaddon` | Bedrock **1.26.30** | commit `b5397cd` |
 | `Shopkeeper-Bedrock-1.26.40.mcaddon` | Bedrock **1.26.40** | commit `115d95c` |
 | `Shopkeeper-Bedrock-1.26.50.mcaddon` | Bedrock **1.26.50** | fork `AdemonG1tHub/Chest-UI` commit `d2771a8` |
 | `Shopkeeper-Bedrock-1.26.60.mcaddon` | Bedrock **1.26.60** | **tự fork** — registry `minecraft-data/bedrock/1.26.60` |
 | `Shopkeeper-Bedrock-1.26.70.mcaddon` | Bedrock **1.26.70** | **tự fork** — registry `minecraft-data/bedrock/1.26.70` (branch `bedrock_1_26_70`) |
+
+Không có bản cho engine **dưới 1.26.32**: các bản đó không có script module `@minecraft/server` 2.9.0 mà addon cần, nên pack sẽ không load được — mọi artifact phát hành đều yêu cầu Bedrock **1.26.32+**.
 
 Chọn đúng file theo phiên bản Bedrock đang chạy rồi import như hướng dẫn ở trên. Dùng nhầm bản vẫn chạy bình thường, nhưng một số item/block thêm mới có thể hiển thị sai icon trong Chest UI.
 
@@ -219,7 +219,7 @@ Addon chứa **cả hai** giao diện trong cùng một BP/RP. Admin chọn giao
 
 | Lệnh | Chức năng |
 |---|---|
-| `/scriptevent shopkeeper:ui actionform` | Chuyển sang ActionForm (form nút bấm; chọn item bằng cách cầm item + right-click). |
+| `/scriptevent shopkeeper:ui actionform` | Chuyển sang ActionForm (form nút bấm). **Item bán** và **nguyên liệu** chọn bằng cách cầm item + right-click; các luồng admin khác cần lấy item từ túi (tạo trade, đặt item vào slot Folder Set, thay nguyên liệu từ giao diện Chest UI) mở danh sách ActionForm phân trang thay cho lưới 54 slot. |
 | `/scriptevent shopkeeper:ui chest` | Chuyển về Chest UI. |
 | `/scriptevent shopkeeper:ui status` | Báo giao diện hiện tại, không thay đổi. |
 
@@ -276,7 +276,7 @@ Cách nhanh để tạo trade với đầy đủ 10 item (1 item bán + 9 nguyê
 ```
 Shopkeeper/
 ├── Shopkeeper Behavior Pack/
-│   ├── manifest.json                  # BP manifest, version 1.3.1, engine 1.26.32
+│   ├── manifest.json                  # BP manifest, version 1.4.0, engine 1.26.32
 │   ├── entities/                      # storage_entity, mailbox_entity
 │   ├── items/                         # tool
 │   └── scripts/
@@ -294,7 +294,7 @@ Shopkeeper/
 │           ├── forms.js, forms.d.ts   # ChestFormData helper
 │           ├── constants.js, typeIds.js, itemIdConfig.js
 ├── Shopkeeper Resource Pack/
-│   ├── manifest.json                  # RP manifest, version 1.5.1
+│   ├── manifest.json                  # RP manifest, version 1.6.0
 │   ├── texts/                         # 36 file .lang + languages.json
 │   ├── ui/                            # server forms & chest UI
 │   └── textures/                      # item & UI textures
@@ -302,8 +302,6 @@ Shopkeeper/
 ├── LICENSE                            # MIT — copyright (c) 2026 ILwHee
 ├── CREDITS.md                         # credit Chest UI (CC BY 4.0) + bản typeIds
 ├── Shopkeeper Behavior Pack.mcaddon   # artifact mặc định
-├── Shopkeeper-Bedrock-1.26.20.mcaddon  # bản cho Bedrock 1.26.20
-├── Shopkeeper-Bedrock-1.26.30.mcaddon  # bản cho Bedrock 1.26.30
 ├── Shopkeeper-Bedrock-1.26.40.mcaddon  # bản cho Bedrock 1.26.40
 ├── Shopkeeper-Bedrock-1.26.50.mcaddon  # bản cho Bedrock 1.26.50 (typeIds từ fork)
 ├── Shopkeeper-Bedrock-1.26.60.mcaddon  # bản cho Bedrock 1.26.60 (typeIds tự fork)
@@ -328,7 +326,7 @@ mv /tmp/shopkeeper.mcaddon "Shopkeeper Behavior Pack.mcaddon"
 unzip -t "Shopkeeper Behavior Pack.mcaddon" | tail -2
 ```
 
-### Build 3 bản Minecraft
+### Build các bản Minecraft
 
 Script API không nhận diện được phiên bản game, nên mỗi bản là một file riêng. Đóng gói từ source tạm (không làm thay đổi source gốc), thay `typeIds.js` bằng commit tương ứng từ Chest UI:
 
@@ -350,8 +348,6 @@ build_one() {
   unzip -t "Shopkeeper-Bedrock-$ver.mcaddon" | tail -1
 }
 
-build_one 1.26.20 24f76f7
-build_one 1.26.30 b5397cd
 build_one 1.26.40 115d95c
 
 # 1.26.50: typeIds từ fork AdemonG1tHub
