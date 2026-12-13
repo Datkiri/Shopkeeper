@@ -386,11 +386,5 @@ shopkeeper.mailbox.admin_item_detail=Người chơi: %s\nVật phẩm: %s\nSố 
 shopkeeper.folderset.set.slot=Vị trí %s
 shopkeeper.decolayout.entry.slot=%s (ô %s)
 
-# ============ BALO ============
-item.shopkeeper:balo.name=Balo
-entity.shopkeeper:balo.name=Balo
-shopkeeper.balo.noneNearby=§eShopkeeper: Không có balo trong phạm vi 16 block.
-shopkeeper.balo.entityInfo=§eBalo %s §fnameTag=%s
-shopkeeper.balo.removed=§aShopkeeper: Đã xóa %s balo.
 shopkeeper.migration.partial=§eKhông thể gộp dữ liệu của %s shop. Kho cũ được giữ lại để khôi phục.
 shopkeeper.ui.page=§8(trang %s/%s)

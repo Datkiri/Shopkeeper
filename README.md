@@ -25,7 +25,6 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 - **Đơn hàng mỗi ngày (daily order)** — yêu cầu item, tiến độ, phần thưởng, "Today's Special" giảm thêm 10%.
 - **Mailbox** — nhận thưởng/host recipient, giao diện admin riêng.
 - **Shulker box** — đọc/ghi nội dung shulker vào storage, cache có hạn.
-- **Balo (`shopkeeper:balo`)** — túi đựng đồ tuỳ biến với giao diện riêng.
 - **Kho bền vững (storage)** — directory lưu metadata theo `nameKey#box` (dimension, entity id, vị trí, primary, conflict), phân biệt `FOUND / EMPTY / UNAVAILABLE / CONFLICT`, chống tạo entity trùng khi chunk unload, merge duplicate an toàn theo đúng slot, migration cho world cũ. Xem thêm [Storage diagnostics](#storage--khôi-phục) trong Shop Manager.
 - **Quản trị (Shop Manager)** — thêm/xoá shop, cleanup storage, diagnostics & recovery, spawn egg NPC.
 - **Đa ngôn ngữ** — 36 file `.lang`, dễ thêm bản dịch mới.
@@ -162,11 +161,8 @@ Scriptevent là cơ chế lệnh của Script API Bedrock, dùng để gọi cá
 | Lệnh | Chức năng |
 |---|---|
 | `/scriptevent namespace:<name> <link>` | Mở trực tiếp UI của một shop/node theo đường dẫn. `<name>` = NameKey của shop, `<link>` = đường dẫn node (vd `fset_1/3` cho set slot). Dùng để share/tester một trade cụ thể mà không cần click qua nhiều màn hình. Handler trong `main.js` chỉ chấp nhận id bắt đầu bằng `namespace:`. Ví dụ lấy được từ lore của Folder Set: `/scriptevent namespace:myshop fset_1/3`. |
-| `/scriptevent shopkeeper:balo_info` | Liệt kê các entity Balo trong vòng ~16 block quanh người chơi, kèm `nameTag` và 8 ký tự đầu của entity id. |
-| `/scriptevent shopkeeper:balo_kill` | Xoá các entity Balo trong vòng 8 block quanh người chơi. (`/kill` không dùng được vì `damage_sensor` chặn sát thương để tránh xoá nhầm túi đang đựng đồ.) |
-| `/scriptevent shopkeeper:balo_kill all` | Xoá **mọi** entity Balo trong dimension hiện tại. |
 
-> Tất cả scriptevent ở trên đều kiểm tra tag `admin`; player thường gọi sẽ bị bỏ qua.
+> Lệnh scriptevent ở trên kiểm tra tag `admin` ở handler tương ứng; player thường gọi sẽ bị bỏ qua.
 
 ---
 
@@ -210,8 +206,8 @@ Cách nhanh để tạo trade với đầy đủ 10 item (1 item bán + 9 nguyê
 Shopkeeper/
 ├── Shopkeeper Behavior Pack/
 │   ├── manifest.json                  # BP manifest, version 1.3.1, engine 1.26.32
-│   ├── entities/                      # storage_entity, mailbox_entity, balo_entity
-│   ├── items/                         # tool, balo
+│   ├── entities/                      # storage_entity, mailbox_entity
+│   ├── items/                         # tool
 │   └── scripts/
 │       ├── main.js                    # entry point, UI & điều phối
 │       ├── storage.js                 # storage engine, directory, status API, merge
@@ -219,7 +215,6 @@ Shopkeeper/
 │       ├── shulker.js                 # shulker read/write & cache
 │       ├── serialize.js               # serialize / localization helpers
 │       ├── logger.js                  # logging có cấu hình
-│       ├── balo.js                    # balo inventory
 │       └── extensions/
 │           ├── folderSetUi.js, fsetCore.js   # folder / folder set
 │           ├── policyStore.js, policyAdminUi.js  # policy system
@@ -231,8 +226,7 @@ Shopkeeper/
 │   ├── manifest.json                  # RP manifest, version 1.5.1
 │   ├── texts/                         # 36 file .lang + languages.json
 │   ├── ui/                            # server forms & chest UI
-│   ├── textures/                      # item & UI textures
-│   └── models/entity/                 # balo model
+│   └── textures/                      # item & UI textures
 ├── docs/specs/                        # thiết kế kỹ thuật
 ├── LICENSE                            # MIT — copyright (c) 2026 ILwHee
 └── Shopkeeper Behavior Pack.mcaddon   # artifact đóng gói sẵn

@@ -382,10 +382,5 @@ shopkeeper.manager.entry.admin.hint=§e[Admin] Click to view options
 shopkeeper.manager.entry.open.hint=§7Click to open shop
 shopkeeper.manager.storage.cleanup=§eClean Storage
 shopkeeper.manager.storage.cleanup.hint=§7Merge duplicate storage and remove junk\n§7(use when there are too many storage entities)
-item.shopkeeper:balo.name=Balo
-entity.shopkeeper:balo.name=Balo
-shopkeeper.balo.noneNearby=§eShopkeeper: No Balo found within 16 blocks.
-shopkeeper.balo.entityInfo=§eBalo %s §fnameTag=%s
-shopkeeper.balo.removed=§aShopkeeper: Removed %s Balo.
 shopkeeper.migration.partial=§eCould not migrate %s shop(s). Old storage was retained for recovery.
 shopkeeper.ui.page=§8(page %s/%s)

@@ -16,7 +16,6 @@ import { folderSetUi, setFolderSetContext, fsetOpenParent } from "./extensions/f
 import { shopLevel, discountedAmount, isSeasonOpen, availableStock, restockTime, eventWindow, advanceQuest, dailyOrderCandidate, policyDiscount, tradeAccessReason } from "./extensions/shopFeatures.js";
 import { createPolicyStore, DEFAULT_SHOP_POLICY, DEFAULT_OFFER_POLICY } from "./extensions/policyStore.js";
 import { editAssignedPolicyUi, editAssignedSuccessRateUi, policyLibraryUi, policySelectUi, decoLayoutPageUi } from "./extensions/policyAdminUi.js";
-import { initBalo } from "./balo.js";
 
 const policyStore = createPolicyStore(mc.world);
 
@@ -50,7 +49,7 @@ mc.world.beforeEvents.entityHurt.subscribe((ev) => {
 	const type = hurt.typeId;
 	const hasTag = typeof hurt.hasTag === "function" ? hurt.hasTag("shopstorage") : false;
 
-	if (type === "shopkeeper:storage_entity" || type === "shopkeeper:mailbox_entity" || type === "shopkeeper:balo" || hasTag) {
+	if (type === "shopkeeper:storage_entity" || type === "shopkeeper:mailbox_entity" || hasTag) {
 		ev.cancel = true;
 	}
 });
@@ -5100,10 +5099,6 @@ mc.system.runInterval(() => cleanupOrphanedStorageEntities(false), 1200);
 
 // Sweep shulker cache quá hạn mỗi ~30 phút (36000 ticks).
 mc.system.runInterval(sweepShulkerCache, 36000);
-
-// Balo di động: bám theo admin đang cầm item shopkeeper:balo.
-try { initBalo(); }
-catch (e) { log.err("entity", e, { action: "initBalo" }); }
 
 // Keep a durable directory of players for the admin mailbox, including players
 // whose mailbox is currently empty.

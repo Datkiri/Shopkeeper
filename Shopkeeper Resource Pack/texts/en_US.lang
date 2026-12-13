@@ -386,11 +386,5 @@ shopkeeper.mailbox.admin_item_detail=Player: %s\nItem: %s\nAmount: %s
 shopkeeper.folderset.set.slot=Slot %s
 shopkeeper.decolayout.entry.slot=%s (slot %s)
 
-# ============ BALO ============
-item.shopkeeper:balo.name=Balo
-entity.shopkeeper:balo.name=Balo
-shopkeeper.balo.noneNearby=§eShopkeeper: No Balo found within 16 blocks.
-shopkeeper.balo.entityInfo=§eBalo %s §fnameTag=%s
-shopkeeper.balo.removed=§aShopkeeper: Removed %s Balo.
 shopkeeper.migration.partial=§eCould not migrate %s shop(s). Old storage was retained for recovery.
 shopkeeper.ui.page=§8(page %s/%s)

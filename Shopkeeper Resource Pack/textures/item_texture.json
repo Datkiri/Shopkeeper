@@ -6,11 +6,6 @@
 			"textures": [
 				"textures/items/stick"
 			]
-		},
-		"shopkeeper_balo": {
-			"textures": [
-				"textures/items/bundle"
-			]
 		}
 	}
 }

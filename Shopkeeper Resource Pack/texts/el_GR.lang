@@ -364,10 +364,5 @@ shopkeeper.policy.group.value=Tag or scoreboard objective
 shopkeeper.policy.group.discount=Cost reduction percent (negative = surcharge)
 shopkeeper.policy.group.deny=Block purchases for this group
 shopkeeper.policy.group.min=Minimum scoreboard value
-item.shopkeeper:balo.name=Balo
-entity.shopkeeper:balo.name=Balo
-shopkeeper.balo.noneNearby=§eShopkeeper: No Balo found within 16 blocks.
-shopkeeper.balo.entityInfo=§eBalo %s §fnameTag=%s
-shopkeeper.balo.removed=§aShopkeeper: Removed %s Balo.
 shopkeeper.migration.partial=§eCould not migrate %s shop(s). Old storage was retained for recovery.
 shopkeeper.ui.page=§8(page %s/%s)
