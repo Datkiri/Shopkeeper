@@ -319,6 +319,8 @@ Storage dùng cơ chế **persistent directory** lưu trong Dynamic Property v�
 - `entityId` chỉ là gợi ý; định danh ổn định là **tag + box**, tự rebind khi ID đổi sau restart.
 - Khi có nhiều entity cùng tag, primary được chọn theo directory; item **chỉ** chuyển sang đúng slot tương ứng khi slot đích trống. Slot có xung đột được giữ lại và ghi log, không tự gộp/mất item.
 - World cũ chưa có directory được migration an toàn: DP có item nhưng không thấy entity → đánh dấu `legacyUnresolved`, không xoá DP, không tự tạo entity.
+- Rebind entity theo tag khi `entityId` đổi sau restart: nếu vị trí entity tìm được lệch quá 3 block so với vị trí đã lưu, addon ghi cảnh báo để admin kiểm tra (vẫn rebind để không chặn recovery hợp lệ).
+- Dọn orphan: entity storage bị mất tag **nhưng còn chứa item** được giữ lại và cảnh báo (tránh mất đồ do tag hỏng); chỉ entity rỗng mới bị xoá.
 
 **Lấy item ra khỏi kho (giao dịch an toàn):** việc rút item qua **View Storage** dùng cơ chế *withdraw* đồng bộ, khoá theo `player|shop|slot`:
 

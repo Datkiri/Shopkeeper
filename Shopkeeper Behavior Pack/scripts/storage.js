@@ -1265,6 +1265,29 @@ class ItemStorage {
 			const found = this._scanTag(nameKey, box);
 			if (found.length === 1) {
 				// entityId có thể thay đổi sau save/restart; tag + box là định danh ổn định.
+				// Nếu entity tìm được khác xa vị trí đã lưu, có thể entity CŨ đang
+				// unloaded và đây là entity khác cùng tag — cảnh báo để admin để ý
+				// (không tự resolve: vẫn rebind như trước, tránh chặn recovery hợp lệ).
+				try {
+					const savedLoc = entry.location;
+					let currentLoc = null;
+					try {
+						if (found[0].entity.location) {
+							const l = found[0].entity.location;
+							currentLoc = { x: l.x, y: l.y, z: l.z };
+						}
+					} catch (_) {}
+					if (savedLoc && currentLoc) {
+						const dx = currentLoc.x - savedLoc.x;
+						const dz = currentLoc.z - savedLoc.z;
+						const dist = Math.sqrt(dx * dx + dz * dz);
+						if (dist > 3) {
+							log.w("entity", "resolve: rebind by tag with location mismatch", {
+								shop: nameKey, box, oldId: entry.entityId, newId: found[0].entity.id, distance: Math.round(dist),
+							});
+						}
+					}
+				} catch (_) {}
 				log.entity("resolve: directory rebind by tag", { shop: nameKey, box, oldId: entry.entityId, newId: found[0].entity.id });
 				return accept(found[0].entity, found[0].dimId);
 			}
@@ -2008,6 +2031,18 @@ class ItemStorage {
 
 				this._clearEntityCacheAll();
 				for (const e of orphans) {
+					// Entity storage mất tag vẫn có thể chứa ItemStack thật (tag bị
+					// xoá nhầm / ghi lỗi). Xoá nó = mất đồ vĩnh viễn. Chỉ dọn
+					// entity rỗng; entity có item được giữ lại + cảnh báo admin.
+					let orphanItems = 0;
+					try { orphanItems = this._countItems(e); } catch (_) { orphanItems = -1; }
+					if (orphanItems !== 0) {
+						log.w("gc", "orphan storage retained (may hold real items)", {
+							entityId: (() => { try { return e.id; } catch (_) { return null; } })(),
+							dim: dim.id, items: orphanItems,
+						});
+						continue;
+					}
 					this.forceRemoveEntity(e);
 					removedCount++;
 				}
