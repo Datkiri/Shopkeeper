@@ -53,6 +53,157 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 
 ---
 
+## Hướng dẫn sử dụng
+
+### Quyền admin (`admin` tag)
+
+Hầu hết thao tác thiết lập và quản trị yêu cầu người chơi có tag **`admin`** (phân biệt chữ hoa/thường, viết thường: `admin`). Gán tag bằng lệnh Bedrock chuẩn trước khi dùng:
+
+```
+/tag @s add admin
+```
+
+Người chơi **không có** tag `admin` chỉ có thể mở shop để giao dịch/mua, không thấy các tuỳ chọn thiết lập, xoá hay quản trị.
+
+### Công cụ Tool (`shopkeeper:tool`)
+
+Tool là item chính để thiết lập shop. Cấp cho chính mình (hoặc admin khác) bằng:
+
+```
+/give @s shopkeeper:tool
+```
+
+Các thao tác với Tool:
+
+| Hành động | Kết quả |
+|---|---|
+| **Cầm Tool, click chuột phải (dùng item)** | Mở **Tool Menu** (xem bảng bên dưới). |
+| **Cầm Tool, click vào NPC chưa có shop** | Mở form **Shop Setup**: chọn loại shop + nhập tag → tạo shop/gán NPC. |
+| **Cầm Tool, click vào NPC đã có shop** | Vào chế độ import công thức (xem mục **Import công thức từ rương** bên dưới). |
+| **Cầm Tool + ngồi xuống (`isSneaking`) click NPC** | Bỏ qua mở UI shop (hữu ích khi cần thao tác khác). |
+
+> Tool chỉ có tác dụng với player có tag `admin`. NPC dùng là entity `minecraft:npc` (lấy qua ô **NPC Spawn Egg** trong Tool Menu hoặc spawn bằng lệnh).
+
+**Tool Menu** (5 nút):
+
+| Nút | Chức năng |
+|---|---|
+| **NPC Spawn Egg** | Cho vào inventory 1 `minecraft:npc_spawn_egg` để spawn NPC làm cửa hàng. |
+| **Shop Manager** | Mở danh sách toàn bộ shop đã tạo. |
+| **Add item using chest** | Bắt đầu/chuẩn bị import công thức từ container (xem bên dưới). |
+| **Open** (Mailbox) | Mở hòm thư của chính mình để nhận thưởng. |
+| **Manage player mailboxes** | Giao diện admin quản lý hòm thư người chơi. |
+
+**Shop Setup** — khi dùng Tool click NPC mới, điền:
+
+- **Select shop type:** `Item` (shop 1 mặt hàng), `Folder` (thư mục chứa nhiều mặt hàng/con), `Folder Set` (lưới 54 slot, 45 set/trang).
+- **Enter shop tag:** tên định danh, **chỉ dùng chữ cái a–z, A–Z, số 0–9 và dấu gạch dưới `_`** (regex `^[a-zA-Z0-9_]+$`). Tag cuối cùng gán cho NPC có dạng `shopkeeper:<tag>:<loại>`.
+- Sau khi tạo: shop `Item` mở ngay form chọn item bán; shop `Folder Set` mở ngay UI đặt item; shop `Folder` chỉ tạo cây rỗng để thêm con sau.
+
+---
+
+### Danh sách lệnh
+
+Tất cả lệnh dưới đây là **custom command** (`/…`) hoặc **scriptevent** (`/scriptevent …`) của Bedrock. Lệnh `/e:*` được đăng ký lúc world startup; nếu gõ lệnh không nhận diện được, hãy đảm bảo Behavior Pack đã được bật và (nếu client yêu cầu) bật Experimental Features/Beta APIs rồi **rejoin world**.
+
+#### 1. `/e:ecraft`
+
+| | |
+|---|---|
+| **Mô tả** | Mở giao diện shop **Ecraft** (một Folder shop dựng sẵn, tag `ecraft`). |
+| **Quyền** | `Any` — mọi người chơi dùng được. |
+| **Hành vi** | Nếu chưa có root `ecraft`, tạo mới với `shop_type: "folder"`. Nếu root cũ bị sai/thiếu `shop_type`, tự chuẩn hoá về `folder` (backfill — giữ nguyên children, storage offset và mọi field khác). Chỉ mở UI sau khi lưu dữ liệu thành công. |
+| **Cách dùng** | Gõ `/e:ecraft` trong chat. Mở ra `folderUi(player, "ecraft", "")`. |
+| **Lưu ý** | Root `ecraft` luôn là folder, kể cả khi nó có đúng 1 mặt hàng — điều này tránh rơi vào heuristic "item shop" của bản cũ. Dùng để tránh phải spawn NPC riêng cho shop dùng chung này. |
+
+#### 2. `/e:manager`
+
+| | |
+|---|---|
+| **Mô tả** | Mở **Shop Manager** — xem và quản lý tất cả shop đã tạo. |
+| **Quyền** | `Any` để mở; các nút quản trị (xoá, policy, cleanup, diagnostics) chỉ hiện với player có tag `admin`. |
+| **Cách dùng** | Gõ `/e:manager`, hoặc vào Tool Menu → **Shop Manager**. |
+| **Giao diện** | Chest 54 ô, mỗi trang 28 shop (4×7). Mỗi shop hiển thị loại: `[Item]` (emerald), `[Folder]` (chest), `[Folder Set]` (ender_chest) kèm NameKey, số con. |
+
+Các ô điều khiển trong Shop Manager:
+
+| Ô | Nút | Chức năng |
+|---|---|---|
+| 46 | Manage player mailboxes *(admin)* | Quản lý hòm thư người chơi. |
+| 47 | Back | Quay lại menu trước. |
+| 48 | Search | Tìm shop theo tên/NameKey (modal nhập chuỗi). |
+| 49 | Config Library *(admin)* | Thư viện policy (shop/offer/event) — tạo, clone, gán, restock. |
+| 50 / 52 | Prev / Next | Chuyển trang danh sách shop. |
+| 51 | Clean Storage *(admin)* | Gộp entity storage trùng và xoá entity rác; báo số entity đã dọn. |
+| 53 | Storage diagnostics *(admin)* | Kiểm tra/khôi phục kho không truy cập được (`UNAVAILABLE`/`CONFLICT`). |
+| 1–28 (lưới 4×7) | Bấm vào 1 shop | Mở menu hành động của shop đó (xem bên dưới). |
+
+**Menu hành động của 1 shop** (khi bấm vào shop trong Manager):
+
+- **Open shop (player view)** — mở shop dưới góc nhìn người mua.
+- **View Storage (raw shop items)** — xem nội dung kho thô theo từng slot.
+- **DELETE THIS SHOP (permanent)** — xoá vĩnh viễn: bản quyết định có hộp thoại xác nhận; xoá toàn bộ JSON data **và** mọi storage entity liên quan, **không thể hoàn tác**.
+
+#### 3. `/e:migrate_entities` *(admin)*
+
+| | |
+|---|---|
+| **Mô tả** | Gộp các **entity storage cũ** (mỗi trade dùng riêng 1 entity) thành kho tập trung tối đa 255 slot/block (`getFreeOffset`), tối ưu số entity. |
+| **Quyền** | `Admin`. |
+| **Cách dùng** | Gõ `/e:migrate_entities` trong chat. Chạy bất đồng bộ, gửi tiến độ qua chat. |
+| **Quy trình** | Với mỗi shop: đọc item từ storage cũ → tính offset trống mới → copy sang kho chính → `flushAndVerify` → lưu root → chỉ sau khi thành công mới xoá storage cũ. Nếu bất kỳ bước nào lỗi, **khôi phục reference và giữ storage cũ để phục hồi** (rollback). |
+| **Thông báo** | `§e[Shopkeeper] Merging entities (Migration)...` → `§a[Shopkeeper] Completed merging %s old storage entities!` → nếu có shop lỗi: `§eCould not migrate %s shop(s). Old storage was retained for recovery.` |
+| **Khuyến nghị** | Backup world trước khi chạy. Dùng khi world có nhiều storage entity rời rạc từ bản cũ; không cần chạy trên world mới. |
+
+#### 4. Các lệnh `/scriptevent` (chỉ admin)
+
+Scriptevent là cơ chế lệnh của Script API Bedrock, dùng để gọi các tác vụ tiện ích không có custom command riêng.
+
+| Lệnh | Chức năng |
+|---|---|
+| `/scriptevent namespace:<name> <link>` | Mở trực tiếp UI của một shop/node theo đường dẫn. `<name>` = NameKey của shop, `<link>` = đường dẫn node (vd `fset_1/3` cho set slot). Dùng để share/tester một trade cụ thể mà không cần click qua nhiều màn hình. Handler trong `main.js` chỉ chấp nhận id bắt đầu bằng `namespace:`. Ví dụ lấy được từ lore của Folder Set: `/scriptevent namespace:myshop fset_1/3`. |
+| `/scriptevent shopkeeper:balo_info` | Liệt kê các entity Balo trong vòng ~16 block quanh người chơi, kèm `nameTag` và 8 ký tự đầu của entity id. |
+| `/scriptevent shopkeeper:balo_kill` | Xoá các entity Balo trong vòng 8 block quanh người chơi. (`/kill` không dùng được vì `damage_sensor` chặn sát thương để tránh xoá nhầm túi đang đựng đồ.) |
+| `/scriptevent shopkeeper:balo_kill all` | Xoá **mọi** entity Balo trong dimension hiện tại. |
+
+> Tất cả scriptevent ở trên đều kiểm tra tag `admin`; player thường gọi sẽ bị bỏ qua.
+
+---
+
+### Import công thức từ rương (chest → shop)
+
+Cách nhanh để tạo trade với đầy đủ 10 item (1 item bán + 9 nguyên liệu) từ một container có sẵn:
+
+1. Đặt item vào rương/barrel/shulker box theo đúng thứ tự: **slot 0 = item bán, slot 1–9 = nguyên liệu** (tối đa 10 item đầu).
+2. Cầm Tool, mở **Tool Menu → Add item using chest** (lần đầu chuyển sang trạng thái chờ container; nút sẽ hiện thêm dòng "click here to cancel" để huỷ).
+3. Click chuột phải vào cái rương chứa item → hiện thông báo "Recipe copied. Now click the NPC shop where you want to add it."
+4. Cầm Tool click vào NPC của shop cần thêm → trade được gán vào (hiện "Add trade" / "Cancel import"). Để huỷ, mở lại Tool Menu bấm nút **Add item using chest** đang hiện "cancel hint".
+
+---
+
+### Giao dịch & chế tạo (người chơi)
+
+1. **Mở shop:** click phải vào NPC (không cần Tool, không cần admin). Shop `Item` mở thẳng giao diện chế tạo; `Folder` mở danh sách để chọn; `Folder Set` mở lưới 54 ô.
+2. **Chọn mặt hàng:** trong shop dạng folder, bấm vào item muốn mua/chế tạo.
+3. **Chế tạo:** giao diệntrade hiển thị item bán + nguyên liệu, số lượng có thể craft, và các điều kiện (level, tồn kho, mùa, sự kiện, giảm giá). Bấm nút chế tạo để nhận item (thưởng được gửi qua **Mailbox** nếu inventory đầy).
+4. **Craft nhiều:** addon tự chia theo `maxAmount` của Bedrock và staged reward qua mailbox — không mất item khi stack vượt ngưỡng.
+5. **Daily Order:** trong trade có bật đơn hàng, bấm **Daily Order** để xem yêu cầu/tiến độ và bấm **Deliver Items** để nộp; hoàn thành sẽ nhận thưởng. "Today's Special" giảm thêm 10% nguyên liệu cho mặt hàng được chọn trong ngày.
+6. **Nhận thưởng:** mở **Tool Menu → Open** (admin) hoặc hòm thư tương ứng để lấy item từ mailbox.
+
+---
+
+### Khắc phục sự cố nhanh
+
+| Triệu chứng | Nguyên nhân / cách xử lý |
+|---|---|
+| Gõ `/e:*` không nhận diện lệnh | Behavior Pack chưa bật, hoặc cần bật Experimental Features rồi rejoin world. |
+| Tool click NPC không mở form | Player chưa có tag `admin` → `/tag @s add admin`. |
+| Shop báo "kho chưa truy cập được" | Chunk chưa load / entity kho chưa truy cập được → đi lại gần vị trí kho, mở **Shop Manager → Storage diagnostics (ô 53)** để recover. Addon **không** tự spawn kho mới. |
+| Nhiều storage entity trùng / kho lộn xộn | Vào **Shop Manager → Clean Storage (ô 51)** để gộp; với world cũ nhiều entity rời rạc dùng `/e:migrate_entities`. |
+| Item thưởng không vào inventory | Kiểm tra **Mailbox** — reward tự động gửi qua hòm thư khi inventory đầy. |
+
+---
+
 ## Cấu trúc dự án
 
 ```
