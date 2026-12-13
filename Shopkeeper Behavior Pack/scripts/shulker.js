@@ -267,7 +267,7 @@ export function readShulker(item, player, storageName, slot) {
             };
 
             try {
-                if (!place(dispenserPos, `setblock ${pos.x} ${pos.y} ${pos.z} dispenser ["facing_direction"=1]`, "minecraft:dispenser")) {
+                if (!place(dispenserPos, `setblock ${pos.x} ${pos.y} ${pos.z} dispenser ["facing_direction"=1] keep`, "minecraft:dispenser")) {
                     deleteShulkerCache(storageName, slot);
                     resolve([]);
                     return;
@@ -283,7 +283,7 @@ export function readShulker(item, player, storageName, slot) {
                 }
 
                 inv.container.setItem(0, item.clone());
-                if (!place(redstonePos, `setblock ${redstonePos.x} ${redstonePos.y} ${redstonePos.z} redstone_block`, "minecraft:redstone_block")) {
+                if (!place(redstonePos, `setblock ${redstonePos.x} ${redstonePos.y} ${redstonePos.z} redstone_block keep`, "minecraft:redstone_block")) {
                     cleanup();
                     deleteShulkerCache(storageName, slot);
                     resolve([]);
