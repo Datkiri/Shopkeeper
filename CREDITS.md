@@ -1,0 +1,39 @@
+# Credits / Ghi nhận nguồn mã nguồn mở
+
+## Chest UI
+
+Addon này sử dụng và đã **chỉnh sửa** hệ thống giao diện **Chest UI** (biến Action Form thành giao diện rương 27/54 ô) từ repository:
+
+- Nguồn: https://github.com/Herobrine643928/Chest-UI.git
+- Tác giả gốc (Original pack): [LeGend077](https://github.com/LeGend077)
+- Người duy trì (Maintained by): [Herobrine64](https://discord.com/users/330740982117302283) và [LeGend077](https://discord.com/users/695712100072292482)
+- Pattern function bởi: [Aex66](https://github.com/Aex66)
+- Giấy phép: **Creative Commons Attribution 4.0 International (CC BY 4.0)** — xem bản đầy đủ tại https://creativecommons.org/licenses/by/4.0/
+
+**Cảm ơn Herobrine64, LeGend077 và Aex66** đã chia sẻ công cụ tuyệt vời này.
+
+### Phần được sử dụng / chỉnh sửa
+
+Các file sau có nguồn gốc từ Chest UI và đã được điều chỉnh để hoạt động trong Shopkeeper (thêm size tuỳ biến, custom content, integration với policy/shop, cập nhật type ID theo phiên bản Minecraft):
+
+- `Shopkeeper Behavior Pack/scripts/extensions/forms.js`
+- `Shopkeeper Behavior Pack/scripts/extensions/constants.js`
+- `Shopkeeper Behavior Pack/scripts/extensions/typeIds.js`
+- `Shopkeeper Resource Pack/ui/chest_server_form.json`, `chest_inventory_system.json`, `furnace_server_form.json`
+- `Shopkeeper Resource Pack/textures/ui/*` (nền và icon liên quan)
+
+### Hỗ trợ nhiều phiên bản Minecraft
+
+`typeIds.js` (ánh xạ type ID → ID nội bộ dùng để render item trong Chest UI) được lấy từ các commit tương ứng của repository Chest UI:
+
+| Bản Minecraft | Commit gốc |
+|---|---|
+| Bedrock 1.26.20 | `24f76f7` |
+| Bedrock 1.26.30 | `b5397cd` |
+| Bedrock 1.26.40 | `115d95c` |
+
+Mỗi file `.mcaddon` trong mục Releases được đóng gói với `typeIds.js` của đúng bản tương ứng. Xem thêm trong [README](./README.md#nhiều-bản-minecraft).
+
+---
+
+Phần mã còn lại của Shopkeeper được cấp phép theo **MIT License** (`LICENSE`, copyright 2026 ILwHee). Việc ghi nhận ở trên không làm thay đổi giấy phép MIT của phần mã do Shopkeeper phát triển; nó chỉ đáp ứng điều kiện attribution của CC BY 4.0 cho phần mã mượn từ Chest UI.

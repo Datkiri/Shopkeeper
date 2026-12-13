@@ -13,6 +13,8 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 | **Tác giả / ký tên** | `ILwHee` |
 | **Kho mã nguồn** | https://github.com/Datkiri/Shopkeeper |
 
+> **Credit:** Hệ thống giao diện rương (Chest UI) trong addon được mượn và chỉnh sửa từ [Chest-UI](https://github.com/Herobrine643928/Chest-UI.git) của Herobrine64 & LeGend077 (CC BY 4.0) — **cảm ơn tác giả rất nhiều!** Xem chi tiết trong [CREDITS.md](./CREDITS.md).
+
 ---
 
 ## Tính năng chính
@@ -50,6 +52,22 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 6. Trong world, dùng item **Tool** (`shopkeeper:tool`) để mở menu: spawn NPC, mở Shop Manager, import công thức, v.v.
 
 > **Lưu ý khi nâng cấp từ bản cũ:** sau khi import bản mới, vào **Shop Manager → Storage diagnostics/recovery** để kiểm tra các box được đánh dấu `UNAVAILABLE` (nếu có) và khôi phục khi đang đứng gần vị trí kho đã lưu. Addon **không** tự spawn entity thay thế khi chưa truy cập được kho.
+
+---
+
+## Nhiều bản Minecraft
+
+Script API của Bedrock **không có** hàm nào để đọc số phiên bản game tại runtime (`SystemInfo` chỉ có `memoryTier`). Vì vậy addon được phát hành thành **3 file riêng**, mỗi file nhúng đúng bảng `typeIds.js` (ánh xạ type ID → ID nội bộ để render item trong Chest UI) của bản Minecraft tương ứng:
+
+| File | Dành cho | typeIds gốc |
+|---|---|---|
+| `Shopkeeper-Bedrock-1.26.20.mcaddon` | Bedrock **1.26.20** | commit `24f76f7` |
+| `Shopkeeper-Bedrock-1.26.30.mcaddon` | Bedrock **1.26.30** | commit `b5397cd` |
+| `Shopkeeper-Bedrock-1.26.40.mcaddon` | Bedrock **1.26.40** | commit `115d95c` |
+
+Chọn đúng file theo phiên bản Bedrock đang chạy rồi import như hướng dẫn ở trên. Dùng nhầm bản vẫn chạy bình thường, nhưng một số item/block thêm mới có thể hiển thị sai icon trong Chest UI.
+
+> Cả 3 bản dùng chung manifest `min_engine_version = 1.26.32`; nếu máy bạn cũ hơn 1.26.32 hãy cập nhật Bedrock trước khi import.
 
 ---
 
@@ -231,7 +249,11 @@ Shopkeeper/
 │   └── textures/                      # item & UI textures
 ├── docs/specs/                        # thiết kế kỹ thuật
 ├── LICENSE                            # MIT — copyright (c) 2026 ILwHee
-└── Shopkeeper Behavior Pack.mcaddon   # artifact đóng gói sẵn
+├── CREDITS.md                         # credit Chest UI (CC BY 4.0) + bản typeIds
+├── Shopkeeper Behavior Pack.mcaddon   # artifact mặc định
+├── Shopkeeper-Bedrock-1.26.20.mcaddon  # bản cho Bedrock 1.26.20
+├── Shopkeeper-Bedrock-1.26.30.mcaddon  # bản cho Bedrock 1.26.30
+└── Shopkeeper-Bedrock-1.26.40.mcaddon  # bản cho Bedrock 1.26.40
 ```
 
 ---
@@ -250,6 +272,35 @@ zip -r -q /tmp/shopkeeper.mcaddon \
 mv /tmp/shopkeeper.mcaddon "Shopkeeper Behavior Pack.mcaddon"
 unzip -t "Shopkeeper Behavior Pack.mcaddon" | tail -2
 ```
+
+### Build 3 bản Minecraft
+
+Script API không nhận diện được phiên bản game, nên mỗi bản là một file riêng. Đóng gói từ source tạm (không làm thay đổi source gốc), thay `typeIds.js` bằng commit tương ứng từ Chest UI:
+
+```bash
+cd /path/to/Shopkeeper
+git clone --depth 50 https://github.com/Herobrine643928/Chest-UI.git /tmp/Chest-UI
+
+build_one() {
+  ver="$1"; commit="$2"
+  work="/tmp/shopkeeper-build-$ver"
+  rm -rf "$work"; mkdir -p "$work"
+  cp -r "Shopkeeper Behavior Pack" "Shopkeeper Resource Pack" "$work/"
+  git -C /tmp/Chest-UI show "$commit:BP/scripts/extensions/typeIds.js" \
+    > "$work/Shopkeeper Behavior Pack/scripts/extensions/typeIds.js"
+  ( cd "$work" && zip -r -q "/tmp/shopkeeper-$ver.mcaddon" \
+      "Shopkeeper Behavior Pack" "Shopkeeper Resource Pack" \
+      -x "*.DS_Store" "*/node_modules/*" )
+  mv "/tmp/shopkeeper-$ver.mcaddon" "Shopkeeper-Bedrock-$ver.mcaddon"
+  unzip -t "Shopkeeper-Bedrock-$ver.mcaddon" | tail -1
+}
+
+build_one 1.26.20 24f76f7
+build_one 1.26.30 b5397cd
+build_one 1.26.40 115d95c
+```
+
+> Lưu ý: `--depth 50` đủ để fetch 3 commit trên; nếu repo sâu hơn hãy dùng `git clone` thường. Có thể tăng depth nếu cần.
 
 Kiểm tra nhanh sau khi build:
 
@@ -302,6 +353,8 @@ Mã nguồn trong repository này được phát hành theo giấy phép **MIT L
 **Không có bảo hành:** phần mềm được cung cấp "nguyên trạng" (AS IS), không bảo hành dưới bất kỳ hình thức nào. Chi tiết đầy đủ nằm trong file `LICENSE`.
 
 Bạn **không cần xin phép** để dùng cho mục đích thương mại, để bán, hay để tích hợp vào sản phẩm của mình — chỉ cần tuân thủ điều kiện giữ thông báo bản quyền nêu trên.
+
+> Phần giao diện Chest UI được mượn từ [Chest-UI](https://github.com/Herobrine643928/Chest-UI.git) theo giấy phép **CC BY 4.0** — yêu cầu ghi nhận tác giả. Xem [`CREDITS.md`](./CREDITS.md). Điều này không làm thay đổi quyền thương mại của phần mã Shopkeeper (MIT).
 
 ---
 
