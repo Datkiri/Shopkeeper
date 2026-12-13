@@ -58,6 +58,8 @@ shopkeeper.create.item=§bItem
 shopkeeper.create.item.hint=§l§6|§r§7 Tambah slot dagangan baharu
 shopkeeper.delete=§cPadam
 shopkeeper.delete.hint=§l§6|§r§7 Pilih item untuk dipadam
+shopkeeper.delete.body=Delete "%s" and everything inside it?
+shopkeeper.delete.empty=There is nothing to delete here.
 shopkeeper.properties=§eProperties
 shopkeeper.properties.hint=§l§6|§r§7 Klik untuk edit properties
 
@@ -111,6 +113,7 @@ shopkeeper.slot.hint=Klik untuk letak item/folder
 shopkeeper.tool.import.ready=Resipi telah disalin. Sekarang klik NPC kedai yang anda mahu tambahkannya.
 shopkeeper.tool.import.apply=Tambah urus niaga
 shopkeeper.tool.import.cancel=Batalkan import
+shopkeeper.import.title=Choose a trade to import
 shopkeeper.tool.import.cancelled=Import dibatalkan.
 shopkeeper.tool.menu.add_chest=Tambah item dari peti
 shopkeeper.tool.menu.cancel_hint=Klik di sini untuk membatalkan
@@ -440,3 +443,4 @@ shopkeeper.ui.mode.save.failed=§cCould not save the UI mode.
 
 shopkeeper.npc.quick.created=Trade NPC created. Set it up in the form that just opened.
 shopkeeper.npc.quick.failed=Could not create the trade NPC.
+shopkeeper.npc.quick.cancelled=NPC removed.

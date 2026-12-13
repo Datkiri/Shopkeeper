@@ -94,7 +94,11 @@ export function createTradeStore(world = mc.world) {
 					const last = json.charCodeAt(end - 1);
 					if (end < json.length && last >= 0xd800 && last <= 0xdbff) end--; // surrogate pair
 					const partKey = prefix + written.length;
-					world.setDynamicProperty(partKey, json.slice(start, end));
+					const slice = json.slice(start, end);
+					world.setDynamicProperty(partKey, slice);
+					if (world.getDynamicProperty(partKey) !== slice) {
+						throw new Error("Trade part write verification failed: " + name + "#" + written.length);
+					}
 					written.push(partKey);
 					start = end;
 				}

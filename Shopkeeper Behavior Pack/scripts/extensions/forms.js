@@ -334,7 +334,7 @@ function getAttributeModifiers(item) {
 
 	try {
 		if (slot === 'mainhand') {
-			loreLines.push('§7When in Main Hand:');
+			loreLines.push('When in Main Hand:');
 
 			let damage = WEAPON_DAMAGE[typeId] || 1;
 
@@ -375,7 +375,7 @@ function getAttributeModifiers(item) {
 				// Correct slot name mapping for Java parity if requested
 				const displaySlotName = slot === 'chest' ? 'Body' : (slot.charAt(0).toUpperCase() + slot.slice(1));
 
-				loreLines.push(`§7When on ${displaySlotName}:`);
+				loreLines.push(`When on ${displaySlotName}:`);
 
 				const protection = armorComp.protection || 0;
 				if (protection > 0) {
@@ -411,7 +411,7 @@ function getDurabilityLore(item) {
 		const current = durability.maxDurability - durability.damage;
 		const max = durability.maxDurability;
 
-		return [`§7Durability: ${current} / ${max}`];
+		return [`Durability: ${current} / ${max}`];
 	} catch (e) {
 		return [];
 	}

@@ -13,7 +13,7 @@ import { log, isLogEnabled, LOG_ENABLED } from "./logger.js";
 // (FSET_PAGE_SIZE, fsetIsSetNode, parseDecoFormValues, ...) do folderSetUi.js
 // tự import trực tiếp — không kéo vào đây để tránh import thừa gây nhiễu.
 // LƯU Ý: createCategory() gọi nextChildNamespace() nên BẮT BUỘC phải có ở đây.
-import { STORAGE_MAX_SLOT, fsetSlotToPage, collectSubtreeStorageRefs, nextChildNamespace } from "./extensions/fsetCore.js";
+import { STORAGE_MAX_SLOT, fsetSlotToPage, collectSubtreeStorageRefs, nextChildNamespace, nextFreeSlot } from "./extensions/fsetCore.js";
 import { folderSetUi, setFolderSetContext, fsetOpenParent } from "./extensions/folderSetUi.js";
 import { shopLevel, discountedAmount, isSeasonOpen, availableStock, restockTime, eventWindow, advanceQuest, dailyOrderCandidate, policyDiscount, tradeAccessReason } from "./extensions/shopFeatures.js";
 import { createPolicyStore, DEFAULT_SHOP_POLICY, DEFAULT_OFFER_POLICY } from "./extensions/policyStore.js";
@@ -41,7 +41,7 @@ const policyStore = createPolicyStore(mc.world, tradeStore);
 const actionFormContext = {
 	mc, tradeStore, policyStore,
 	isPlayerValid, isAdminNow, sendTitle, sendItemTitle,
-	getNode, getParentLink, loadTradeRoot, saveTradeRoot, isItemShopRoot,
+	getNode, getParentLink, loadTradeRoot, saveTradeRoot, isItemShopRoot, isTradeOpen,
 	getDailySpecialNamespace, activeTrade, stockDisplay, checkTradeAccess,
 	playerShopProgress, effectiveShopPolicy, effectiveReduction, shopLevel,
 	discountedAmount, discountedIngredients, ingredientAmount, itemKeyOf, normalizeItem,
@@ -1001,7 +1001,7 @@ function getDisplayLore(item, storageName, slot) {
 
 					if (cItem.lore && cItem.lore.length > 0) {
 						for (const l of cItem.lore) {
-							rawtext.push({ text: `\n  §7${l}` });
+							rawtext.push({ text: `\n  ${l}` });
 						}
 					}
 
@@ -1051,7 +1051,7 @@ function getDisplayLore(item, storageName, slot) {
 					const bLore = bItem.getLore && bItem.getLore();
 					if (bLore && bLore.length > 0) {
 						for (const l of bLore) {
-							rawtext.push({ text: `\n  §7${l}` });
+							rawtext.push({ text: `\n  ${l}` });
 						}
 					}
 
@@ -1802,7 +1802,7 @@ function importFolderUi(player, rootName, link, items, page = 0, back = null) {
 	const maxPage = Math.max(0, Math.ceil(children.length / 28) - 1);
 	page = Math.max(0, Math.min(page, maxPage));
 	if (isActionFormMode(mc.world)) return openActionFormImportFolder(player, rootName, link, items, page, back);
-	const form = new ChestFormData("54").title(maxPage ? `${node.display_name ?? rootName} §8(${page + 1}/${maxPage + 1})` : node.display_name ?? rootName);
+	const form = new ChestFormData("54").title(maxPage ? `${node.display_name ?? rootName} (${page + 1}/${maxPage + 1})` : node.display_name ?? rootName);
 	applyFolderPattern(form);
 	const inventory = player.getComponent("minecraft:inventory")?.container;
 	const inventoryCounts = new Map();
@@ -1915,7 +1915,7 @@ function beginTradeImport(player, rootName) {
  * Extracted verbatim from the playerInteractWithEntity path so the admin
  * quick-spawn scriptevent can reuse the exact same setup flow.
  */
-function setupNpcUi(player, npc) {
+function setupNpcUi(player, npc, opts = {}) {
 	_guardForm(new ModalFormData()
 		.title({ translate: "shopkeeper.setup.title" })
 		.dropdown({ translate: "shopkeeper.setup.type.label" }, [
@@ -1926,11 +1926,18 @@ function setupNpcUi(player, npc) {
 		.textField({ translate: "shopkeeper.setup.tag.label" }, "", { defaultValue: "" })
 		.show(player)
 		.then(res => {
-			if (res.canceled) return;
+			if (res.canceled) {
+				if (opts.discardOnAbort) {
+					try { npc.remove(); } catch (_) { }
+					sendTitle(player, "shopkeeper.npc.quick.cancelled");
+				}
+				return;
+			}
 			const shopType = res.formValues[0];
 			const rawTag = res.formValues[1]?.trim();
 			if (!rawTag || !/^[a-zA-Z0-9_]+$/.test(rawTag)) {
 				sendTitle(player, "shopkeeper.tag.invalid");
+				mc.system.run(() => setupNpcUi(player, npc, opts));
 				return;
 			}
 			const existingRoot = loadTradeRoot(rawTag);
@@ -2198,8 +2205,14 @@ function createNewTradeItem(player, name, link) {
 			return;
 		}
 
+		const isSetContainer = currentRoot.shop_type === "folderSet" || currentNode.type === "folderSet";
+		let gridSlot;
+		if (isSetContainer) {
+			gridSlot = nextFreeSlot(currentNode.children || []);
+			if (gridSlot === -1) { sendTitle(player, "shopkeeper.storage.full"); return; }
+		}
 		currentNode.children = currentNode.children || [];
-		currentNode.children.push({
+		const newTrade = {
 			type: "item",
 			namespace,
 			tradeId: newTradeId(),
@@ -2207,7 +2220,9 @@ function createNewTradeItem(player, name, link) {
 			display_name: getItemDisplayName(item),
 			storage: name,
 			storageOffset: offset
-		});
+		};
+		if (gridSlot !== undefined) newTrade.slot = gridSlot;
+		currentNode.children.push(newTrade);
 		saveTradeRoot(name, currentRoot);
 		if (!storageWriteForUi(player, name, offset + 0, item.clone()).ok) return;
 		sendTitle(player, "shopkeeper.trade.item.created");
@@ -2464,14 +2479,16 @@ function returnRefsToPlayer(player, refs) {
 	for (const r of refs) {
 		if (!r || typeof r.storage !== "string") continue;
 		if (!byStorage.has(r.storage)) byStorage.set(r.storage, []);
-		byStorage.get(r.storage).push(r.offset);
+		byStorage.get(r.storage).push(r);
 	}
-	for (const [storageName, offsets] of byStorage) {
+	for (const [storageName, storageRefs] of byStorage) {
 		// Không được coi UNAVAILABLE/CONFLICT là rỗng rồi xoá ref của shop khác.
 		const all = storageReadForUi(player, storageName);
 		if (!all) continue;
-		for (const offset of offsets) {
-			for (let s = 0; s < 10; s++) {
+		for (const r of storageRefs) {
+			const offset = r.offset;
+			const span = Number.isInteger(r.blockSize) && r.blockSize > 0 ? Math.min(r.blockSize, 10) : 10;
+			for (let s = 0; s < span; s++) {
 				const item = all[offset + s];
 				if (!item) continue;
 				try {
@@ -2492,7 +2509,8 @@ function clearStorageRefs(player, refs) {
 	if (!refs || refs.length === 0) return;
 	for (const r of refs) {
 		if (!r || typeof r.storage !== "string") continue;
-		for (let s = 0; s < 10; s++) {
+		const span = Number.isInteger(r.blockSize) && r.blockSize > 0 ? Math.min(r.blockSize, 10) : 10;
+		for (let s = 0; s < span; s++) {
 			try { Storage.set(player, r.storage, r.offset + s, undefined); } catch (_) { }
 		}
 	}
@@ -2573,6 +2591,8 @@ setFolderSetContext({
 	saveTradeRoot,
 	getNode,
 	getParentLink,
+	isActionFormMode,
+	openActionFormFolder,
 	folderUi,
 	enhancedTradeUi,
 	selectItemFromInventory,
@@ -2755,7 +2775,7 @@ function folderUi(player, name, link, requestedPage, parentPage) {
 				if (!isActionFormMode(mc.world)) {
 					const uiLine = `UI: /scriptevent namespace:${name} ${nextLink}`;
 					if (loreArr.length > 0) loreObj.rawtext.push({ text: "\n" });
-					loreObj.rawtext.push({ text: "§7" }, { text: uiLine });
+					loreObj.rawtext.push({ text: uiLine });
 				}
 				form.button(
 					slot,
@@ -2828,7 +2848,7 @@ function folderUi(player, name, link, requestedPage, parentPage) {
 			if (player.hasTag("admin") && !isActionFormMode(mc.world)) {
 				const itemLink = link.length > 0 ? link + "/" + child.namespace : child.namespace;
 				const uiLine = `UI: /scriptevent namespace:${name} ${itemLink}`;
-				sellLoreObj.rawtext.push({ text: "\n" }, { text: "§7" }, { text: uiLine });
+				sellLoreObj.rawtext.push({ text: "\n" }, { text: uiLine });
 			}
 			form.button(
 				slot,
@@ -3338,7 +3358,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 						itemRawtext.push({ text: "\n" });
 					}
 					for (let j = 0; j < cItem.lore.length; j++) {
-						itemRawtext.push({ text: `§7${cItem.lore[j]}` });
+						itemRawtext.push({ text: cItem.lore[j] });
 						if (j < cItem.lore.length - 1) {
 							itemRawtext.push({ text: "\n" });
 						}
@@ -3434,7 +3454,7 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 								itemRawtext.push({ text: "\n" });
 							}
 							for (let j = 0; j < bLore.length; j++) {
-								itemRawtext.push({ text: "§7" + bLore[j] });
+								itemRawtext.push({ text: bLore[j] });
 								if (j < bLore.length - 1) {
 									itemRawtext.push({ text: "\n" });
 								}
@@ -4655,7 +4675,7 @@ function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
 	// View Storage trực tiếp lấy item ra khỏi kho → CHỈ admin. Giữ chỗ bằng nút
 	// vô hiệu cho player thường để không làm xô lệch chỉ số các nút quản trị.
 	if (isAdmin) form.button({ translate: "shopkeeper.manager.storage" });
-	else form.button({ rawtext: [{ translate: "shopkeeper.manager.storage" }, { text: " §7(admin only)" }] });
+	else form.button({ rawtext: [{ translate: "shopkeeper.manager.storage" }, { text: " (admin only)" }] });
 	if (isAdmin) {
 		form.button({ translate: "shopkeeper.manager.delete" });
 		form.button({ translate: "shopkeeper.policy.assign.shop" });
@@ -4805,7 +4825,7 @@ function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(p
 				]
 			};
 			const texture = shop.shopType === "item" ? "minecraft:emerald" : shop.shopType === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest";
-			form.button(slot, { rawtext: [{ translate: typeKey }, { text: ` §f${shop.displayName}` }] }, lore, texture, 1, 0, false);
+			form.button(slot, { rawtext: [{ translate: typeKey }, { text: ` ${shop.displayName}` }] }, lore, texture, 1, 0, false);
 		}
 	}
 
@@ -5161,10 +5181,20 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 	mc.system.run(() => {
 		if (!isAdminNow(player)) return;
 		const loc = player.location;
+		const blockX = Math.floor(loc.x);
+		const blockZ = Math.floor(loc.z);
+		const feetY = Math.floor(loc.y);
+		let spawnY = feetY;
+		try {
+			const feetBlock = player.dimension.getBlock({ x: blockX, y: feetY, z: blockZ });
+			if (feetBlock && feetBlock.isAir === false && feetBlock.isLiquid === false && feetBlock.isSolid === true) {
+				spawnY = feetY + 1;
+			}
+		} catch (_) { /* chunk may be unloaded — keep feetY */ }
 		const pos = {
-			x: Math.floor(loc.x) + 0.5,
-			y: Math.floor(loc.y),
-			z: Math.floor(loc.z) + 0.5
+			x: blockX + 0.5,
+			y: spawnY,
+			z: blockZ + 0.5
 		};
 		let npc;
 		try {
@@ -5181,7 +5211,7 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 			{ translate: "shopkeeper.prefix" },
 			{ translate: "shopkeeper.npc.quick.created" }
 		] });
-		setupNpcUi(player, npc);
+		setupNpcUi(player, npc, { discardOnAbort: true });
 	});
 });
 

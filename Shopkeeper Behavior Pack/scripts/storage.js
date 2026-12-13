@@ -1101,7 +1101,7 @@ class ItemStorage {
 		try {
 			entity.addTag(tag);
 			entity.addTag("shopstorage");
-			entity.nameTag = `§8[Shop §7${nameKey}#${boxIndex}§8]`;
+			entity.nameTag = `[Shop ${nameKey}#${boxIndex}]`;
 		} catch (e) {
 			log.err("entity", e, { action: "spawnEntity.tagging", shop: nameKey, box: boxIndex });
 		}

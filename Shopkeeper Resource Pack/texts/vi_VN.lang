@@ -58,6 +58,8 @@ shopkeeper.create.item=§bItem
 shopkeeper.create.item.hint=§l§6|§r§7 Thêm slot giao dịch mới
 shopkeeper.delete=§cXóa
 shopkeeper.delete.hint=§l§6|§r§7 Chọn mục để xóa
+shopkeeper.delete.body=Xoá "%s" và toàn bộ bên trong?
+shopkeeper.delete.empty=Không có gì để xoá ở đây.
 shopkeeper.properties=§eThuộc tính
 shopkeeper.properties.hint=§l§6|§r§7 Nhấn để chỉnh sửa thuộc tính
 
@@ -319,6 +321,7 @@ shopkeeper.manager.storage.cleanup.hint=§7Gộp storage bị trùng và xóa r�
 shopkeeper.tool.import.ready=Đã sao chép giao dịch. Bây giờ hãy nhấn vào NPC shop mà bạn muốn thêm giao dịch này.
 shopkeeper.tool.import.apply=Thêm giao dịch
 shopkeeper.tool.import.cancel=Hủy nhập
+shopkeeper.import.title=Chọn một giao dịch để nhập
 shopkeeper.tool.import.cancelled=Đã hủy thao tác nhập giao dịch.
 shopkeeper.tool.menu.add_chest=Thêm item bằng rương
 shopkeeper.tool.menu.cancel_hint=Nhấn vào đây để hủy hành động
@@ -444,3 +447,4 @@ shopkeeper.ui.mode.save.failed=§cKhông thể lưu giao diện.
 
 shopkeeper.npc.quick.created=Trade NPC created. Set it up in the form that just opened.
 shopkeeper.npc.quick.failed=Could not create the trade NPC.
+shopkeeper.npc.quick.cancelled=Đã xoá NPC.

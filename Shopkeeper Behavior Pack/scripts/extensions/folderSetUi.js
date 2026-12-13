@@ -86,6 +86,11 @@ function findChildAtSlot(children, absSlot) {
  */
 export function folderSetUi(player, rootName, link, page = 0, importContext = null) {
 	link = typeof link === "string" ? link : "";
+	// ActionForm mode has no slot grid; the import context is the one exception
+	// because placing a chest's contents into a specific slot needs the grid.
+	if (!importContext && ctx?.isActionFormMode?.(mc.world) && typeof ctx.openActionFormFolder === "function") {
+		return ctx.openActionFormFolder(player, rootName, link, 0);
+	}
 	log.open("folderSetUi", { player: player.name, rootName, link, page });
 
 	const root = ctx.loadTradeRoot(rootName);
@@ -105,7 +110,7 @@ export function folderSetUi(player, rootName, link, page = 0, importContext = nu
 	const isNested = link.length > 0;
 
 	let title = node.display_name ?? rootName;
-	if (FSET_MAX_PAGES > 1) title = `${title} §8(${curPage + 1}/${FSET_MAX_PAGES})`;
+	if (FSET_MAX_PAGES > 1) title = `${title} (${curPage + 1}/${FSET_MAX_PAGES})`;
 
 	const form = new ChestFormData("54").title(title);
 
@@ -331,8 +336,8 @@ function fsetRenderFolderButton(form, uiSlot, child, admin, rootName, link) {
 	if (admin) {
 		loreObj.rawtext.push(
 			{ text: "\n" },
-			{ text: "§7UI: " },
-			{ text: `§f/scriptevent namespace:${rootName} ${link ? link + "/" + child.namespace : child.namespace}` }
+			{ text: "UI: " },
+			{ text: `/scriptevent namespace:${rootName} ${link ? link + "/" + child.namespace : child.namespace}` }
 		);
 	}
 	form.button(

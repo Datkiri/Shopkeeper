@@ -58,6 +58,8 @@ shopkeeper.create.item=§b ပစ္စည်း
 shopkeeper.create.item.hint=§l§6|§r§7 ကုန်သွယ်မှုနေရာအသစ်ထည့်ရန်
 shopkeeper.delete=§c ဖျက်ရန်
 shopkeeper.delete.hint=§l§6|§r§7 ဖျက်ရန်ပစ္စည်းရွေးချယ်ပါ
+shopkeeper.delete.body=Delete "%s" and everything inside it?
+shopkeeper.delete.empty=There is nothing to delete here.
 shopkeeper.properties=§e ဂုဏ်သတ္တိများ
 shopkeeper.properties.hint=§l§6|§r§7 ဂုဏ်သတ္တိများပြင်ဆင်ရန်နှိပ်ပါ
 
@@ -111,6 +113,7 @@ shopkeeper.slot.hint= ပစ္စည်း/ဖိုလ်ဒါချရန်
 shopkeeper.tool.import.ready=ကုန်သွယ်မှုပုံစံကို ကူးယူပြီးပါပြီ။ ထည့်လိုသောဆိုင် NPC ကို ယခုနှိပ်ပါ။
 shopkeeper.tool.import.apply=ကုန်သွယ်မှု ထည့်ရန်
 shopkeeper.tool.import.cancel=တင်သွင်းမှုကို ပယ်ဖျက်ရန်
+shopkeeper.import.title=Choose a trade to import
 shopkeeper.tool.import.cancelled=တင်သွင်းမှုကို ပယ်ဖျက်ပြီးပါပြီ။
 shopkeeper.tool.menu.add_chest=သေတ္တာမှ ပစ္စည်းထည့်ရန်
 shopkeeper.tool.menu.cancel_hint=လုပ်ဆောင်ချက်ကို ပယ်ဖျက်ရန် ဤနေရာနှိပ်ပါ
@@ -440,3 +443,4 @@ shopkeeper.ui.mode.save.failed=§cCould not save the UI mode.
 
 shopkeeper.npc.quick.created=Trade NPC created. Set it up in the form that just opened.
 shopkeeper.npc.quick.failed=Could not create the trade NPC.
+shopkeeper.npc.quick.cancelled=NPC removed.

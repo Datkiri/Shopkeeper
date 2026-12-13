@@ -13,7 +13,7 @@ import Storage from "../storage.js";
 import { plainLocalizationKey } from "../serialize.js";
 import { log } from "../logger.js";
 import { openMailboxUi } from "./mailboxUi.js";
-import { nextChildNamespace } from "./fsetCore.js";
+import { nextChildNamespace, nextFreeSlot } from "./fsetCore.js";
 import { loadShulkerCache } from "../shulker.js";
 import { openActionFormDeleteNode } from "./actionformAdminUi.js";
 
@@ -45,7 +45,7 @@ function _guardForm(promise, tag) {
 function actionIcon(icon) {
 	if (icon === null || icon === undefined || icon === "") return "minecraft:barrier";
 	const s = String(icon);
-	return /^-?\d+$/.test(s) ? s : s; // numeric id, texture path or item id: pass through
+	return s; // numeric id, texture path or item id: pass through
 }
 
 function navActions(opts = {}) {
@@ -56,15 +56,42 @@ function navActions(opts = {}) {
 	return out;
 }
 
+/** Normalise any label/body value into a rawtext component array. */
+function toRaw(value) {
+	if (value === null || value === undefined) return [];
+	if (typeof value === "string") return [{ text: value }];
+	if (Array.isArray(value)) {
+		const out = [];
+		for (const v of value) out.push(...toRaw(v));
+		return out;
+	}
+	if (typeof value === "object") {
+		if (Array.isArray(value.rawtext)) {
+			const out = [];
+			for (const v of value.rawtext) out.push(...toRaw(v));
+			return out;
+		}
+		if (value.text !== undefined) return [{ text: String(value.text) }];
+		if (value.translate) return [value];
+	}
+	return [{ text: String(value) }];
+}
+
 /** Single ActionForm list renderer used by every ActionForm-mode screen. */
-function showActionList(player, title, body, actions, tag = "actionList") {
+function showActionList(player, title, body, actions, tag = "actionList", onCancel) {
 	if (!ctx.isPlayerValid(player)) return;
 	const form = new ActionFormData().title(title);
 	if (body) form.body(body);
-	for (const a of actions) form.button(a.label, actionIcon(a.icon));
+	for (const a of actions) {
+		const label = a.body ? { rawtext: [...toRaw(a.label), { text: "\n" }, ...toRaw(a.body)] } : a.label;
+		form.button(label, actionIcon(a.icon));
+	}
 	mc.system.run(() => {
 		_guardForm(form.show(player).then(res => {
-			if (res.canceled || res.selection === undefined) return;
+			if (res.canceled || res.selection === undefined) {
+				if (typeof onCancel === "function") onCancel();
+				return;
+			}
 			const a = actions[res.selection];
 			if (a && typeof a.run === "function") a.run();
 		}), tag);
@@ -76,7 +103,6 @@ function tradeIngredientCount(node) {
 		? node.ingredientSlots : TRADE_BLOCK_LEGACY - 1;
 	return Math.min(TRADE_INGREDIENT_SLOTS, Math.max(1, n));
 }
-function tradeBlockSize(node) { return tradeIngredientCount(node) + 1; }
 
 function pageWindow(items, requestedPage, pageSize = ACTIONFORM_PAGE_SIZE) {
 	const arr = Array.isArray(items) ? items : [];
@@ -142,7 +168,7 @@ function pickKeyOf(player) { return player?.id ?? "?"; }
 
 function pickBar(player, key) {
 	mc.system.run(() => {
-		try { player.onScreenDisplay.setActionBar({ rawtext: [{ text: "[§l§6 Server §r] " }, { translate: key }] }); } catch (_) {}
+		try { player.onScreenDisplay.setActionBar({ rawtext: [{ translate: "shopkeeper.prefix" }, { translate: key }] }); } catch (_) {}
 	});
 }
 
@@ -293,7 +319,16 @@ export function openActionFormFolder(player, name, link, requestedPage, parentPa
 	}
 
 	const requested = resolvePage(player, name, link, requestedPage, parentPage);
-	const children = node.children || [];
+	let children = node.children || [];
+	const isSetNode = node.type === "folderSet" || (link === "" && root?.shop_type === "folderSet");
+	if (isSetNode && children.some(c => c && Number.isInteger(c.slot))) {
+		// Match the chest grid order: slot-bearing children first by slot, slot-less last.
+		children = children.slice().sort((a, b) => {
+			const as = a && Number.isInteger(a.slot) ? a.slot : Number.MAX_SAFE_INTEGER;
+			const bs = b && Number.isInteger(b.slot) ? b.slot : Number.MAX_SAFE_INTEGER;
+			return as - bs;
+		});
+	}
 	const win = pageWindow(children, requested.page, 28);
 	const page = win.page;
 	parentPage = requested.parentPage;
@@ -328,6 +363,13 @@ export function openActionFormFolder(player, name, link, requestedPage, parentPa
 			invMap.set(key, (invMap.get(key) || 0) + (it.amount ?? 0));
 		}
 	}
+	const storageCache = new Map();
+	const readStorage = (storageName) => {
+		if (storageCache.has(storageName)) return storageCache.get(storageName);
+		const value = ctx.storageReadForUi(player, storageName);
+		storageCache.set(storageName, value);
+		return value;
+	};
 
 	for (const child of win.items) {
 		if (child.type === "category" || child.type === "folderSet") {
@@ -348,7 +390,7 @@ export function openActionFormFolder(player, name, link, requestedPage, parentPa
 			if (!isAdmin && !ctx.isTradeOpen(root, child, player)) continue;
 			const storageName = child.storage ?? name;
 			const offset = child.storageOffset || 0;
-			const all = ctx.storageReadForUi(player, storageName);
+			const all = readStorage(storageName);
 			const sell = all?.[offset];
 			if (!sell) {
 				if (isAdmin) actions.push({
@@ -415,6 +457,12 @@ function openActionFormSellPick(player, shopId, existingChild, link) {
 				child.storage = child.storage || shopId;
 				if (child.storageOffset === undefined) child.storageOffset = 0;
 			} else {
+				const isSetContainer = data.shop_type === "folderSet" || data.type === "folderSet";
+				let slot;
+				if (isSetContainer) {
+					slot = nextFreeSlot(data.children || []);
+					if (slot === -1) { ctx.sendTitle(player, "shopkeeper.storage.full"); return; }
+				}
 				child = {
 					type: "item", namespace: nextChildNamespace(data.children || [], "trade"),
 					tradeId: ctx.newTradeId(), offerPolicyId: "default",
@@ -422,6 +470,7 @@ function openActionFormSellPick(player, shopId, existingChild, link) {
 					storageOffset: ctx.getFreeOffset(data, shopId),
 					ingredientSlots: TRADE_INGREDIENT_SLOTS
 				};
+				if (slot !== undefined) child.slot = slot;
 				if (!data.children) data.children = [];
 				data.children.push(child);
 			}
@@ -643,7 +692,7 @@ export function openActionFormTrade(player, rootName, tradeNode, link) {
 
 function deleteTradeFromCraft(player, rootName, tradeNode, link, sellItem, storageName) {
 	const offset = tradeNode.storageOffset || 0;
-	const refs = [{ storage: storageName, offset, blockSize: tradeBlockSize(tradeNode) }];
+	const refs = [{ storage: storageName, offset, blockSize: TRADE_BLOCK_LEGACY }];
 	ctx.deleteChoiceForm(player, {
 		refs,
 		bodyKey: "shopkeeper.ui.delete.trade.body",
@@ -693,5 +742,6 @@ mc.system.runInterval(() => {
 
 export {
 	showActionList, navActions, pageWindow, _guardForm,
-	beginIngredientPick, ingredientListUi, writeSellItem, TRADE_BLOCK_LEGACY
+	beginIngredientPick, ingredientListUi, writeSellItem, TRADE_BLOCK_LEGACY,
+	tradeIngredientCount
 };

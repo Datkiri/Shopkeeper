@@ -140,6 +140,17 @@ export function nextChildNamespace(children, prefix) {
 }
 
 /**
+ * Slot trống đầu tiên cho con của một container folderSet.
+ * Quét các `slot` đã dùng rồi trả về số nguyên nhỏ nhất còn trống; -1 nếu đầy.
+ */
+export function nextFreeSlot(children, maxSlots = FSET_MAX_PAGES * FSET_PAGE_SIZE) {
+	const used = new Set();
+	for (const c of children || []) if (c && Number.isInteger(c.slot)) used.add(c.slot);
+	for (let i = 0; i < maxSlots; i++) if (!used.has(i)) return i;
+	return -1;
+}
+
+/**
  * Parse formValues của decorationForm theo đúng layout đã build:
  *
  * Thứ tự field (index tăng dần):

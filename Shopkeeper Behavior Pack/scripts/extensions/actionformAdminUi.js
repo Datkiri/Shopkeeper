@@ -12,29 +12,94 @@ import { plainLocalizationKey } from "../serialize.js";
 import { openMailboxAdminUi } from "./mailboxUi.js";
 import { collectSubtreeStorageRefs } from "./fsetCore.js";
 import {
-	showActionList, navActions, pageWindow, _guardForm, beginItemPick
+	showActionList, navActions, pageWindow, _guardForm, tradeIngredientCount
 } from "./actionformUi.js";
 
 /** Upstream helpers injected by main.js (same object as actionformUi). */
 let ctx = null;
 export function initActionFormAdminUi(context) { ctx = context; }
 
-/** Ingredient select: admin picks the item instead of browsing a Chest inventory form. */
+/** Ingredient select: list the non-empty ingredient slots and delete the picked one. */
 export function openActionFormIngredientSelect(player, storageName, sellItem, inventory, rootName, tradeNode, link) {
-	beginItemPick(player, { target: "ingredient-pick", onDone: (item) => {
-		const offset = tradeNode.storageOffset || 0;
-		const idx = Number.isInteger(tradeNode?.ingredientSlots) ? tradeNode.ingredientSlots : 9;
-		ctx.storageWriteForUi(player, tradeNode.storage ?? storageName, offset + idx, item);
-		ctx.sendTitle(player, "shopkeeper.item.added");
-		mc.system.run(() => ctx.openActionFormTrade(player, rootName, tradeNode, link));
-	} });
+	const offset = tradeNode.storageOffset || 0;
+	const all = ctx.storageReadForUi(player, storageName);
+	if (!all) return;
+	const count = tradeIngredientCount(tradeNode);
+	const entries = [];
+	for (let slot = 1; slot <= count; slot++) {
+		const item = all[offset + slot];
+		if (item) entries.push({ slot, item });
+	}
+	if (entries.length === 0) {
+		ctx.sendTitle(player, "shopkeeper.ingredient.none");
+		return;
+	}
+	const back = () => ctx.openActionFormTrade(player, rootName, tradeNode, link);
+	const actions = navActions({ back });
+	for (const { slot, item } of entries) {
+		const lore = ctx.getDisplayLore(item, storageName, offset + slot);
+		actions.push({
+			label: { rawtext: ctx.getItemNameRawtext(item) },
+			icon: item.typeId,
+			body: lore?.rawtext?.length ? { rawtext: lore.rawtext } : undefined,
+			run: () => {
+				const res = ctx.storageWriteForUi(player, storageName, offset + slot, undefined);
+				if (!res || !res.ok) return;
+				ctx.sendTitle(player, "shopkeeper.ingredient.deleted");
+				mc.system.run(back);
+			}
+		});
+	}
+	showActionList(player, { translate: "shopkeeper.ingredient.select.title" }, null, actions, "actionformIngredientSelect");
 }
 
-/** Same-signature replacement for selectItemFromInventory(). */
+/** Same-signature replacement for selectItemFromInventory(): callback(invIndex) or callback(null). */
 export function openActionFormInventorySelect(player, previewItem, callback) {
-	beginItemPick(player, { target: "inventory", onDone: (item) => {
-		if (typeof callback === "function") callback(item);
-	} });
+	if (!ctx.isPlayerValid(player)) return;
+	let settled = false;
+	const finish = (value) => {
+		if (settled) return;
+		if (typeof callback !== "function") { settled = true; return; }
+		if (!ctx.isPlayerValid(player)) return;
+		settled = true;
+		callback(value);
+	};
+	const inv = player.getComponent("minecraft:inventory")?.container;
+	const entries = [];
+	if (inv) {
+		for (let i = 0; i < inv.size; i++) {
+			const item = inv.getItem(i);
+			if (item) entries.push({ slot: i, item });
+		}
+	}
+	const title = { translate: "shopkeeper.inventory.select.title" };
+	const previewRaw = previewItem ? ctx.getItemNameRawtext(previewItem) : [];
+	if (entries.length === 0) {
+		showActionList(player, title, { translate: "shopkeeper.item.notfound" },
+			navActions({ back: () => finish(null) }), "actionformInventorySelect", () => finish(null));
+		return;
+	}
+	const render = (requestedPage) => {
+		const win = pageWindow(entries, requestedPage, 8);
+		const actions = navActions({
+			back: () => finish(null),
+			prev: win.page > 0 ? () => render(win.page - 1) : null,
+			next: win.page < win.maxPage ? () => render(win.page + 1) : null
+		});
+		for (const { slot, item } of win.items) {
+			actions.push({
+				label: { rawtext: ctx.getItemNameRawtext(item) },
+				icon: item.typeId,
+				run: () => finish(slot)
+			});
+		}
+		const body = { rawtext: [
+			...(previewRaw.length ? [...previewRaw, { text: "\n" }] : []),
+			{ translate: "shopkeeper.ui.page", with: [String(win.page + 1), String(win.maxPage + 1)] }
+		] };
+		showActionList(player, title, body, actions, "actionformInventorySelect", () => finish(null));
+	};
+	render(0);
 }
 
 /** Delete-node confirmation (ActionForm list instead of 54-slot grid). */
@@ -101,7 +166,10 @@ export function openActionFormImportFolder(player, rootName, link, items, page =
 		if (!it) return;
 		actions.push({
 			label: { rawtext: ctx.getItemNameRawtext(it) }, icon: it.typeId,
-			run: () => ctx.storeImportedTrade(player, rootName, link, items, 0)
+			run: () => {
+				ctx.storeImportedTrade(player, rootName, link, items);
+				mc.system.run(() => openActionFormImportFolder(player, rootName, link, items, win.page, back));
+			}
 		});
 	});
 	showActionList(player,
@@ -138,7 +206,7 @@ export function openActionFormShopManager(player, page = 0, query = "", onBack =
 		actions.push({
 			label: { rawtext: [
 				{ translate: shop.shopType === "item" ? "shopkeeper.manager.type.item" : "shopkeeper.manager.type.folder" },
-				{ text: ` §f${shop.displayName}` }
+				{ text: ` ${shop.displayName}` }
 			] },
 			icon: shop.shopType === "item" ? "minecraft:emerald" : "minecraft:chest",
 			run: () => ctx.showShopActions(player, shop, () => openActionFormShopManager(player, win.page, query, back))

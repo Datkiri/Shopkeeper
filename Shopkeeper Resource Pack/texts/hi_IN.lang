@@ -58,6 +58,8 @@ shopkeeper.create.item=§bवस्तु
 shopkeeper.create.item.hint=§l§6|§r§7 नया व्यापार स्लॉट जोड़ें
 shopkeeper.delete=§cहटाएँ
 shopkeeper.delete.hint=§l§6|§r§7 हटाने के लिए वस्तु चुनें
+shopkeeper.delete.body=Delete "%s" and everything inside it?
+shopkeeper.delete.empty=There is nothing to delete here.
 shopkeeper.properties=§eगुण
 shopkeeper.properties.hint=§l§6|§r§7 गुण संपादित करने के लिए क्लिक करें
 
@@ -111,6 +113,7 @@ shopkeeper.slot.hint=वस्तु/फ़ोल्डर रखने के �
 shopkeeper.tool.import.ready=व्यापार रेसिपी कॉपी हो गई। अब उस दुकान के NPC पर क्लिक करें जहाँ इसे जोड़ना है।
 shopkeeper.tool.import.apply=व्यापार जोड़ें
 shopkeeper.tool.import.cancel=आयात रद्द करें
+shopkeeper.import.title=Choose a trade to import
 shopkeeper.tool.import.cancelled=आयात रद्द कर दिया गया।
 shopkeeper.tool.menu.add_chest=चेस्ट से आइटम जोड़ें
 shopkeeper.tool.menu.cancel_hint=कार्रवाई रद्द करने के लिए यहाँ दबाएँ
@@ -440,3 +443,4 @@ shopkeeper.ui.mode.save.failed=§cCould not save the UI mode.
 
 shopkeeper.npc.quick.created=Trade NPC created. Set it up in the form that just opened.
 shopkeeper.npc.quick.failed=Could not create the trade NPC.
+shopkeeper.npc.quick.cancelled=NPC removed.

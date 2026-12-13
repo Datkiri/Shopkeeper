@@ -58,6 +58,8 @@ shopkeeper.create.item=§bລາຍການ
 shopkeeper.create.item.hint=§l§6|§r§7 ເພີ່ມຊ່ອງຊື້ຂາຍໃໝ່
 shopkeeper.delete=§cລຶບ
 shopkeeper.delete.hint=§l§6|§r§7 ເລືອກລາຍການເພື່ອລຶບ
+shopkeeper.delete.body=Delete "%s" and everything inside it?
+shopkeeper.delete.empty=There is nothing to delete here.
 shopkeeper.properties=§eຄຸນສົມບັດ
 shopkeeper.properties.hint=§l§6|§r§7 ກົດເພື່ອແກ້ໄຂຄຸນສົມບັດ
 
@@ -111,6 +113,7 @@ shopkeeper.slot.hint=ກົດເພື່ອວາງລາຍການ/ໂຟ�
 shopkeeper.tool.import.ready=ຄັດລອກສູດການຄ້າແລ້ວ. ຕອນນີ້ໃຫ້ຄລິກ NPC ຮ້ານຄ້າທີ່ຕ້ອງການເພີ່ມ.
 shopkeeper.tool.import.apply=ເພີ່ມການຄ້າ
 shopkeeper.tool.import.cancel=ຍົກເລີກການນຳເຂົ້າ
+shopkeeper.import.title=Choose a trade to import
 shopkeeper.tool.import.cancelled=ຍົກເລີກການນຳເຂົ້າແລ້ວ.
 shopkeeper.tool.menu.add_chest=ເພີ່ມລາຍການຈາກຫີບ
 shopkeeper.tool.menu.cancel_hint=ຄລິກທີ່ນີ້ເພື່ອຍົກເລີກ
@@ -440,3 +443,4 @@ shopkeeper.ui.mode.save.failed=§cCould not save the UI mode.
 
 shopkeeper.npc.quick.created=Trade NPC created. Set it up in the form that just opened.
 shopkeeper.npc.quick.failed=Could not create the trade NPC.
+shopkeeper.npc.quick.cancelled=NPC removed.

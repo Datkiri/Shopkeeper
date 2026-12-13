@@ -57,6 +57,8 @@ shopkeeper.create.item=§bไอเทม
 shopkeeper.create.item.hint=§l§6|§r§7 เพิ่มช่องแลกเปลี่ยนใหม่
 shopkeeper.delete=§cลบ
 shopkeeper.delete.hint=§l§6|§r§7 เลือกรายการเพื่อลบ
+shopkeeper.delete.body=Delete "%s" and everything inside it?
+shopkeeper.delete.empty=There is nothing to delete here.
 shopkeeper.properties=§eคุณสมบัติ
 shopkeeper.properties.hint=§l§6|§r§7 คลิกเพื่อแก้ไขคุณสมบัติ
 
@@ -111,6 +113,7 @@ shopkeeper.slot.hint=คลิกเพื่อวางไอเทม/โฟ�
 shopkeeper.tool.import.ready=คัดลอกสูตรการค้าแล้ว คลิก NPC ร้านค้าที่ต้องการเพิ่มได้เลย
 shopkeeper.tool.import.apply=เพิ่มการซื้อขาย
 shopkeeper.tool.import.cancel=ยกเลิกการนำเข้า
+shopkeeper.import.title=Choose a trade to import
 shopkeeper.tool.import.cancelled=ยกเลิกการนำเข้าแล้ว
 shopkeeper.tool.menu.add_chest=เพิ่มไอเทมจากหีบ
 shopkeeper.tool.menu.cancel_hint=กดที่นี่เพื่อยกเลิก
@@ -440,3 +443,4 @@ shopkeeper.ui.mode.save.failed=§cCould not save the UI mode.
 
 shopkeeper.npc.quick.created=Trade NPC created. Set it up in the form that just opened.
 shopkeeper.npc.quick.failed=Could not create the trade NPC.
+shopkeeper.npc.quick.cancelled=NPC removed.
