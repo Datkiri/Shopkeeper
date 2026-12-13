@@ -62,7 +62,7 @@ Hầu hết thao tác thiết lập và quản trị yêu cầu người chơi c
 /tag @s add admin
 ```
 
-Người chơi **không có** tag `admin` chỉ có thể mở shop để giao dịch/mua, không thấy các tuỳ chọn thiết lập, xoá hay quản trị.
+Người chơi **không có** tag `admin` chỉ có thể mở shop để giao dịch/mua, không thấy các tuỳ chọn thiết lập, xoá hay quản trị. Riêng nút **View Storage** (lấy item ra khỏi kho) trong Shop Manager chỉ dành cho admin — player thường vẫn thấy nút nhưng có ghi chú `(admin only)` và sẽ bị từ chối nếu bấm. Quyền được **kiểm tra lại tại thời điểm thực thi**, không chỉ lúc mở form.
 
 ### Công cụ Tool (`shopkeeper:tool`)
 
@@ -197,6 +197,7 @@ Cách nhanh để tạo trade với đầy đủ 10 item (1 item bán + 9 nguyê
 | Shop báo "kho chưa truy cập được" | Chunk chưa load / entity kho chưa truy cập được → đi lại gần vị trí kho, mở **Shop Manager → Storage diagnostics (ô 53)** để recover. Addon **không** tự spawn kho mới. |
 | Nhiều storage entity trùng / kho lộn xộn | Vào **Shop Manager → Clean Storage (ô 51)** để gộp; với world cũ nhiều entity rời rạc dùng `/e:migrate_entities`. |
 | Item thưởng không vào inventory | Kiểm tra **Mailbox** — reward tự động gửi qua hòm thư khi inventory đầy. |
+| Bấm lấy item từ kho nhưng túi đầy / báo "đang thao tác" | Giao dịch kho được bảo vệ: túi đầy → item được **trả lại đúng slot cũ** (không mất, không nhân đôi); thao tác trùng lặp trong cùng 1 tick trả `BUSY`. Đợi một nhịp rồi thử lại, hoặc dọn túi. |
 
 ---
 
@@ -266,6 +267,15 @@ Storage dùng cơ chế **persistent directory** lưu trong Dynamic Property v�
 - `entityId` chỉ là gợi ý; định danh ổn định là **tag + box**, tự rebind khi ID đổi sau restart.
 - Khi có nhiều entity cùng tag, primary được chọn theo directory; item **chỉ** chuyển sang đúng slot tương ứng khi slot đích trống. Slot có xung đột được giữ lại và ghi log, không tự gộp/mất item.
 - World cũ chưa có directory được migration an toàn: DP có item nhưng không thấy entity → đánh dấu `legacyUnresolved`, không xoá DP, không tự tạo entity.
+
+**Lấy item ra khỏi kho (giao dịch an toàn):** việc rút item qua **View Storage** dùng cơ chế *withdraw* đồng bộ, khoá theo `player|shop|slot`:
+
+1. Từ chối ngay nếu kho không ở trạng thái `FOUND`, có nhiều entity cùng tag, hoặc container không đọc được — **không** đoán là kho rỗng.
+2. Đọc item vào escrow → **xoá khỏi entity trước** → mới giao vào túi player → settle.
+3. Giao đủ: item bị xoá khỏi kho. Giao một phần: phần dư trả về **đúng slot cũ**. Giao không được / túi đầy / deliver ném lỗi: **rollback toàn bộ** về slot cũ.
+4. Bấm liên tục cùng 1 slot bị trả `BUSY` (chống double-submit). Nút Storage và callback rút item đều re-check tag `admin`; mọi thao tác liên quan tới asset còn đi qua operation lock.
+
+Điều này đảm bảo không có tình trạng "item vừa ở túi vừa lại ở kho" (dupe) ngay cả khi bước ghi/xoá bị lỗi giữa chừng.
 
 **Khôi phục thủ công:** mở **Shop Manager → Storage diagnostics** (ô 53), chọn box cần xử lý. Addon chỉ thử lại khi player đứng gần vị trí đã lưu (bán kính ~160 block) và chunk đã load — không dùng ticking-area tự động cho mọi kho.
 
