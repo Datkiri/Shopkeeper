@@ -448,3 +448,5 @@ shopkeeper.ui.mode.save.failed=§cCould not save the UI mode.
 shopkeeper.npc.quick.created=Trade NPC created. Set it up in the form that just opened.
 shopkeeper.npc.quick.failed=Could not create the trade NPC.
 shopkeeper.npc.quick.cancelled=NPC removed.
+shopkeeper.storage.error.dropped=Could not write the item back to storage; it was dropped at your feet. Please pick it up and report to an admin.
+shopkeeper.storage.error.interrupted=The transfer was interrupted. Please report to an admin to check the storage.

@@ -1629,9 +1629,50 @@ class ItemStorage {
 				}
 			};
 
+			/**
+			 * Phương án dự phòng khi không ghi lại được phần dư vào entity đã
+			 * resolve ở bước 1. Thử ghi lại qua _writeSlot (resolve lại, có thể
+			 * spawn entity mới gần player). Nếu vẫn hỏng, drop vật phẩm tại chân
+			 * player để KHÔNG bao giờ mất đồ; trả về kênh phục hồi để caller báo.
+			 * Trả: "slot" | "dropped" | "lost".
+			 */
+			const recoverRemainder = (stack) => {
+				if (!stack) return "none";
+				// Nếu slot vật lý thực sự đã có item (setItem thành công rồi mới lỗi ở
+				// bước sau) thì coi như đã khôi phục, tránh nhân đôi khi drop thêm.
+				try {
+					const cont = this._getContainer(entity);
+					if (cont?.getItem(local)) return "slot";
+				} catch (_) {}
+				try {
+					const w = this._writeSlot(player, nameKey, slot, stack);
+					if (w?.ok) return "slot";
+				} catch (_) {}
+				try {
+					if (player?.isValid !== false && player?.dimension?.spawnItem && player?.location) {
+						player.dimension.spawnItem(stack.clone ? stack.clone() : stack, player.location);
+						return "dropped";
+					}
+				} catch (e) {
+					log.err("disk", e, { action: "withdraw.recover.drop", shop: nameKey, slot });
+				}
+				return "lost";
+			};
+
 			if (added <= 0) {
 				// Không thêm được gì → trả TOÀN BỘ về slot cũ (fail-closed, không mất đồ).
-				settle(escrow);
+				if (!settle(escrow)) {
+					const via = recoverRemainder(escrow);
+					log.err("disk", new Error("withdraw full-rollback settle failed"), {
+						action: "withdraw.rollback", shop: nameKey, slot, typeId: escrow.typeId,
+						amount: expected, recoveredVia: via,
+					});
+					return {
+						ok: false, status: "ERROR",
+						reason: via === "dropped" ? "rollback-dropped-at-feet" : (via === "slot" ? "rollback-retried" : "rollback-failed"),
+						added: 0, leftover: expected, recoveredVia: via,
+					};
+				}
 				log.flow("withdraw: full rollback", { shop: nameKey, slot, typeId: escrow.typeId });
 				return { ok: false, status: "FULL", reason: "inventory-full", added: 0, leftover: expected };
 			}
@@ -1640,12 +1681,29 @@ class ItemStorage {
 				// Thêm một phần → trả phần CÒN LẠI về đúng slot cũ.
 				let rest = null;
 				try { rest = escrow.clone(); rest.amount = expected - added; } catch (_) { rest = escrow.clone(); }
-				settle(rest);
+				if (!settle(rest)) {
+					const via = recoverRemainder(rest);
+					log.err("disk", new Error("withdraw partial-rollback settle failed"), {
+						action: "withdraw.partial-rollback", shop: nameKey, slot, added,
+						typeId: rest.typeId, amount: rest.amount, recoveredVia: via,
+					});
+					// Phần đã thêm vẫn ở túi player (không nhân đôi). Không báo ok: true
+					// giả khi phần dư chắc chắn chưa về kho.
+					return {
+						ok: false, status: "ERROR",
+						reason: via === "dropped" ? "partial-dropped-at-feet" : (via === "slot" ? "partial-retried" : "partial-rollback-failed"),
+						added, leftover: expected - added, recoveredVia: via,
+					};
+				}
 				log.flow("withdraw: partial", { shop: nameKey, slot, added, leftover: expected - added });
 				return { ok: true, status: this.STATUS.FOUND, reason: "partial", added, leftover: expected - added };
 			}
 
-			settle(null);
+			if (!settle(null)) {
+				// Item đã vào túi player và slot đã cleared ở bước 3; lỗi ở đây chỉ là
+				// cache/prune. Không mất đồ, nhưng không giả vờ mọi thứ sạch sẽ.
+				log.w("disk", "withdraw settle(null) failed (cache only)", { action: "withdraw.settle", shop: nameKey, slot });
+			}
 			log.flow("withdraw: done", { shop: nameKey, slot, typeId: escrow.typeId, added });
 			return { ok: true, status: this.STATUS.FOUND, reason: null, added, leftover: 0 };
 		} finally {
