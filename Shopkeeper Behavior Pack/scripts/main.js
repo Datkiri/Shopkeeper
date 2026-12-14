@@ -20,44 +20,659 @@ import { createPolicyStore, DEFAULT_SHOP_POLICY, DEFAULT_OFFER_POLICY } from "./
 import { editAssignedPolicyUi, editAssignedSuccessRateUi, policyLibraryUi, policySelectUi, decoLayoutPageUi } from "./extensions/policyAdminUi.js";
 // Unified UI: mode switch + ActionForm presentation. Business logic stays here.
 import { getUiMode, setUiMode, isActionFormMode, getUiModeStatus } from "./extensions/uiMode.js";
-import {
-	initActionFormUi, handlePickEvent, clearActionFormPickState,
-	openActionFormFolder, openActionFormTrade
-} from "./extensions/actionformUi.js";
-import {
-	initActionFormAdminUi, openActionFormDeleteNode, openActionFormImportFolder,
-	openActionFormShopManager, openActionFormStoragePage,
-	openActionFormIngredientSelect, openActionFormInventorySelect
-} from "./extensions/actionformAdminUi.js";
+import { typeIdToDataId, typeIdToID } from "./extensions/typeIds.js";
+import { custom_content, custom_content_keys, number_of_custom_items } from "./extensions/constants.js";
 
 /** Cửa hàng trade DP — tự phân đoạn shop lớn, đọc/ghi/xoá có verify. */
 const tradeStore = createTradeStore(mc.world);
 const policyStore = createPolicyStore(mc.world, tradeStore);
 
-/**
- * Presentation-only bridge: ActionForm screens call these upstream helpers.
- * Every DP/storage write remains in origin/main (P0 fixes c7c4c55 / fe90c16 / a15f5b0).
- */
-const actionFormContext = {
-	mc, tradeStore, policyStore,
-	isPlayerValid, isAdminNow, sendTitle, sendItemTitle,
-	getNode, getParentLink, loadTradeRoot, saveTradeRoot, isItemShopRoot, isTradeOpen,
-	getDailySpecialNamespace, activeTrade, stockDisplay, checkTradeAccess,
-	playerShopProgress, effectiveShopPolicy, effectiveReduction, shopLevel,
-	discountedAmount, discountedIngredients, ingredientAmount, itemKeyOf, normalizeItem,
-	questStatus, getItemDisplayName, getItemNameRawtext, getDisplayDurability, getDisplayLore,
-	_wrapDisplay, getStatusRaw,
-	storageReadForUi, storageWriteForUi, storageStatusNotice,
-	beginAssetOp: _beginAssetOp, endAssetOp: _endAssetOp,
-	craftOnce, craftMultiple, newTradeId, getFreeOffset, bumpDataVersion,
-	openDailyOrderBoard, setting, createCategory, createNewTradeItem, editFolderProperties,
-	deleteChoiceForm, removeSellItemAsAdmin, returnRefsToPlayer, clearStorageRefs,
-	getAllShops, showShopActions, toolMenuUi, storeImportedTrade,
-	policyLibraryUi,
-	openActionFormFolder, openActionFormTrade
+/* =====================================================================
+ * ACTIONFORM EDITION — ported verbatim from the ActionForm pack.
+ * 16 ingredients / trade (block 17). Block length varies per node, so old
+ * 10-slot data and new 17-slot data coexist in one 2550-slot space.
+ * Items are picked with beforeEvents.itemUse (no form).
+ * ===================================================================== */
+const TRADE_INGREDIENT_SLOTS = 16;
+const TRADE_BLOCK_NEW = TRADE_INGREDIENT_SLOTS + 1;
+const TRADE_BLOCK_LEGACY = 10;
+const ACTIONFORM_PAGE_SIZE = 8;
+const PICK_TIMEOUT_TICKS = 600;
+
+function tradeIngredientCount(node) {
+	const n = Number.isInteger(node?.ingredientSlots) && node.ingredientSlots > 0
+		? node.ingredientSlots
+		: TRADE_BLOCK_LEGACY - 1;
+	// Data nguon khong tin cay (import tay / parse sai) khong duoc tao block vuot 255.
+	return Math.min(TRADE_INGREDIENT_SLOTS, Math.max(1, n));
+}
+
+function tradeBlockSize(node) { return tradeIngredientCount(node) + 1; }
+
+function allocateTradeOffset(root, blockSize, storageName) {
+	const used = [];
+	function scan(node) {
+		if (!node) return;
+		if (typeof node.storageOffset === 'number' &&
+			(storageName === undefined || !node.storage || node.storage === storageName)) {
+			used.push([node.storageOffset, node.storageOffset + tradeBlockSize(node)]);
+		}
+		if (node.children) for (const c of node.children) scan(c);
+	}
+	scan(root);
+	used.sort((a, b) => a[0] - b[0]);
+	let start = 0;
+	for (const [a, b] of used) {
+		if (start + blockSize <= a) break;
+		if (start < b) start = b;
+	}
+	if (start + blockSize - 1 > STORAGE_MAX_SLOT) return -1;
+	return start;
+}
+
+/* ---------------------------------------------------------------------
+ * Icon helpers. extensions/forms.js in this tree does not export
+ * resolveIcon()/getDisplayTexture(), so both are copied verbatim from the
+ * ActionForm pack (extensions/forms.js) instead of being imported.
+ * ------------------------------------------------------------------- */
+function getDisplayTexture(texture) {
+	if (custom_content_keys.has(texture)) {
+		return custom_content[texture].texture;
+	}
+
+	if (texture.includes('/') || texture.includes('.png')) {
+		return texture;
+	}
+
+	const targetTexture = texture;
+
+	const isRegistered = typeIdToDataId.has(targetTexture) || typeIdToID.has(targetTexture);
+
+	if (!isRegistered) {
+		return 'minecraft:info_update2';
+	}
+
+	return targetTexture;
+}
+
+function resolveIcon(texture, enchanted) {
+	const t = getDisplayTexture(texture || "minecraft:barrier");
+	const ID = typeIdToDataId.get(t) ?? typeIdToID.get(t);
+	if (ID !== undefined) {
+		const totalOffset = getTotalCustomItemOffset() || number_of_custom_items;
+		const safeID = ID + (ID < 256 ? 0 : totalOffset);
+		return String((safeID * 65536) + (enchanted ? 32768 : 0));
+	}
+	return t;
+}
+
+/* ---------------------------------------------------------------------
+ * storage.js in this tree is frozen and has no getBlock(); the ported
+ * ActionForm bodies call Storage.getBlock(player, key, offset, size).
+ * Attached here, verbatim, so `this` is still the Storage singleton.
+ * ------------------------------------------------------------------- */
+Storage.getBlock = function getBlock(player, nameKey, offset, size) {
+	const out = [];
+	if (!nameKey || !Number.isInteger(offset) || offset < 0 || !Number.isInteger(size) || size <= 0) return out;
+	for (let i = 0; i < size; i++) {
+		const slot = offset + i;
+		if (slot > 2549) { out.push(undefined); continue; }
+		try { out[i] = this.getLive(player, nameKey, slot); }
+		catch (_) { out[i] = undefined; }
+	}
+	return out;
 };
-initActionFormUi(actionFormContext);
-initActionFormAdminUi(actionFormContext);
+
+function itemFingerprint(item) {
+	if (!item) return null;
+	let typeId = null;
+	try { typeId = item.typeId ?? null; } catch (_) { return null; }
+	if (!typeId) return null;
+	try {
+		const base = normalizeItem(item);
+		return base ? JSON.stringify({ t: base.typeId, n: base.nameTag, l: base.lore, e: base.enchantments, d: base.damage }) : typeId;
+	} catch (_) {
+		return typeId;
+	}
+}
+
+/** Memo fingerprint theo identity của chính object ItemStack (WeakMap). */
+const _fingerprintMemo = new WeakMap();
+
+function itemFingerprintOf(item) {
+	if (!item || (typeof item !== "object" && typeof item !== "function")) return itemFingerprint(item);
+	let cached = _fingerprintMemo.get(item);
+	if (cached === undefined) {
+		cached = itemFingerprint(item);
+		_fingerprintMemo.set(item, cached);
+	}
+	return cached;
+}
+
+function buildInventoryIndex(inventory) {
+	const index = new Map();
+	if (!inventory || typeof inventory.size !== "number" || typeof inventory.getItem !== "function") return index;
+	for (let slot = 0; slot < inventory.size; slot++) {
+		const stack = inventory.getItem(slot);
+		if (!stack) continue;
+		const fp = itemFingerprintOf(stack);
+		if (fp === null) continue;
+		let bucket = index.get(fp);
+		if (!bucket) { bucket = { count: 0, slots: [], items: [] }; index.set(fp, bucket); }
+		bucket.count += stack.amount ?? 0;
+		bucket.slots.push(slot);
+		bucket.items.push(stack);
+	}
+	return index;
+}
+
+function aggregateRequirements(ingredients) {
+	const byFingerprint = new Map();
+	const ordered = [];
+	for (const mat of ingredients || []) {
+		if (!mat) continue;
+		const amount = ingredientAmount(mat);
+		if (!Number.isInteger(amount) || amount <= 0) continue;
+		const fp = itemFingerprintOf(mat);
+		const existing = fp !== null ? byFingerprint.get(fp) : undefined;
+		if (existing) existing.amount += amount;
+		else {
+			const entry = { item: mat, amount, fingerprint: fp };
+			if (fp !== null) byFingerprint.set(fp, entry);
+			ordered.push(entry);
+		}
+	}
+	return ordered;
+}
+
+function countMatchingInInventory(inventory, template, index) {
+	let total = 0;
+	if (index) {
+		const fp = itemFingerprintOf(template);
+		const bucket = fp !== null ? index.get(fp) : undefined;
+		if (!bucket) return 0;
+		for (const stack of bucket.items) if (itemMatches(stack, template)) total += stack.amount ?? 0;
+		return total;
+	}
+	for (let slot = 0; slot < inventory.size; slot++) {
+		const stack = inventory.getItem(slot);
+		if (stack && itemMatches(stack, template)) total += stack.amount ?? 0;
+	}
+	return total;
+}
+
+/**
+ * Back / Previous / Next luon dung TRUOC cac nut noi dung.
+ * Chi la THU TU TUONG DOI: thieu Back thi Prev/Next doi index, nhung
+ * showActionList() map index -> action object theo dung thu tu nay nen
+ * khong co nut nao bi doi nghia (review gstack §1 R1).
+ */
+function navActions(opts = {}) {
+	const out = [];
+	if (opts.back) out.push({ label: { translate: "shopkeeper.ui.back" }, icon: "textures/ui/arrow_left", run: opts.back });
+	if (opts.prev) out.push({ label: { translate: "shopkeeper.ui.prev" }, icon: "textures/ui/arrow_left", run: opts.prev });
+	if (opts.next) out.push({ label: { translate: "shopkeeper.ui.next" }, icon: "textures/ui/arrow_right", run: opts.next });
+	return out;
+}
+
+/**
+ * Chuan hoa icon truoc khi dua vao ActionFormData.button().
+ *  - so (numeric-ID cua item, CO THE AM) -> giu nguyen, KHONG resolve lai
+ *  - "textures/..."              -> giu nguyen (resolveIcon tra ve chinh no)
+ *  - "minecraft:xxx"             -> doi sang numeric-ID qua resolveIcon()
+ */
+function actionIcon(icon) {
+	if (icon === null || icon === undefined || icon === "") return "minecraft:barrier";
+	const s = String(icon);
+	// minecraft:barrier co ID -161 -> numeric -10551296. Regex cu /^\d+$/
+	// khong khop so am => resolve lan 2 => fallback info_update2.
+	if (/^-?\d+$/.test(s)) return s;
+	return resolveIcon(s, false);
+}
+
+/** Cancel (X) = DONG. Khong mo lai man hinh cha, khong ghi du lieu. */
+function showActionList(player, title, body, actions, tag = "actionList") {
+	if (!isPlayerValid(player)) return;
+	const form = new ActionFormData().title(title);
+	if (body) form.body(body);
+	for (const a of actions) form.button(a.label, actionIcon(a.icon));
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (res.canceled || res.selection === undefined) return;
+			const a = actions[res.selection];
+			if (a && typeof a.run === 'function') a.run();
+		}), tag);
+	});
+}
+
+/* ---------------------------------------------------------------------
+ * Back cua Craft theo ngu canh:
+ *  - Mo truc tiep tu NPC (goc)        -> KHONG co Back
+ *  - Mo tu 1 nhanh trong Tool Menu     -> CO Back ve dung man hinh do
+ * ------------------------------------------------------------------- */
+const craftBackMap = new WeakMap();
+function openCraft(player, rootName, tradeNode, link, back) {
+	// back === null/undefined -> xoa sach Back cu, tranh nut Back "dinh" tu
+	// lan mo Craft qua Tool Menu khi sau do player mo thang shop tu NPC.
+	if (typeof back === 'function') craftBackMap.set(player, back);
+	else craftBackMap.delete(player);
+	enhancedTradeUi(player, rootName, tradeNode, link);
+}
+function craftBackOf(player) { return craftBackMap.get(player) || null; }
+function runCraftBack(player) {
+	const back = craftBackOf(player);
+	craftBackMap.delete(player);
+	if (typeof back === 'function') back();
+}
+
+/* ---------------------------------------------------------------------
+ * Item-pick engine: khong co form nao duoc mo.
+ * ------------------------------------------------------------------- */
+const pendingPicks = new Map();
+// Mot cu giu / right-click co the ban NHIEU beforeEvent trong cung tick.
+// Event dau tieu thu pendingPick; cac event cung tick sau phai bi cancel de
+// game khong tu tieu item / dat block (review gstack 2026-12-06, P0).
+const lastPickTick = new Map();
+
+function pickKeyOf(player) { return player?.id ?? "?"; }
+
+/**
+ * beforeEvents chay o restricted-execution mode: setActionBar/setTitle KHONG
+ * duoc goi truc tiep o day. Moi hien thi phai defer qua system.run().
+ */
+function pickBar(player, key) {
+	mc.system.run(() => {
+		try { player.onScreenDisplay.setActionBar({ rawtext: [{ text: "[§l§6 Server §r] " }, { translate: key }] }); } catch (_) {}
+	});
+}
+
+function showPickPrompt(player) {
+	// Title that bi cat chuoi dai -> gui qua chat co prefix (quy tac 4.2/4.4).
+	// Van defer qua system.run vi ham nay chay trong beforeEvent.
+	mc.system.run(() => {
+		try { sendTitle(player, "shopkeeper.ui.pick.prompt"); } catch (_) {}
+	});
+	pickBar(player, "shopkeeper.ui.pick.hint");
+}
+
+function cancelPick(player, reasonKey) {
+	const k = pickKeyOf(player);
+	if (!pendingPicks.has(k)) return;
+	pendingPicks.delete(k);
+	if (reasonKey) pickBar(player, reasonKey);
+}
+
+function beginItemPick(player, pick) {
+	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
+	const k = pickKeyOf(player);
+	if (pendingPicks.has(k)) {
+		pendingPicks.delete(k);
+		sendTitle(player, "shopkeeper.ui.pick.conflict");
+	}
+	// Pick moi phai co the duoc tieu thu ngay trong tick hien tai.
+	lastPickTick.delete(k);
+	pendingPicks.set(k, {
+		...pick,
+		startedTick: mc.system.currentTick,
+		expiresTick: mc.system.currentTick + PICK_TIMEOUT_TICKS,
+		startedSlot: player.selectedSlotIndex
+	});
+	showPickPrompt(player);
+}
+
+/**
+ * Dispatcher duy nhat. Tra ve true neu event da duoc tieu thu boi pending pick.
+ * beforeEvents chay o restricted-execution -> clone stack NGAY, moi ghi trong system.run().
+ */
+function handlePickEvent(ev) {
+	const player = ev.source || ev.player;
+	if (!player) return false;
+	const k = pickKeyOf(player);
+	const now = mc.system.currentTick;
+	// De-dup theo tick: event thu 2 tro len cua cung mot cu giu KHONG duoc
+	// roi xuong logic thuong (game se tieu item / dat block) va KHONG duoc
+	// goi onDone lan nua.
+	if (lastPickTick.get(k) === now) {
+		if ('cancel' in ev) ev.cancel = true;
+		return true;
+	}
+	const pick = pendingPicks.get(k);
+	if (!pick) return false;
+	if ('cancel' in ev) ev.cancel = true;
+	lastPickTick.set(k, now);
+	if (now > pick.expiresTick) { cancelPick(player, "shopkeeper.ui.pick.timeout"); return true; }
+	if (player.isSneaking) { cancelPick(player, "shopkeeper.ui.pick.cancelled"); return true; }
+	const stack = ev.itemStack;
+	if (!stack || stack.typeId === "minecraft:air") { cancelPick(player, "shopkeeper.ui.pick.cancelled"); return true; }
+	// Cam dung chinh tool admin = huy (khong set tool lam nguyen lieu).
+	if (stack.typeId === "shopkeeper:tool") { cancelPick(player, "shopkeeper.ui.pick.cancelled"); return true; }
+	if (pick.startedSlot != null && player.selectedSlotIndex !== pick.startedSlot) {
+		cancelPick(player, "shopkeeper.ui.pick.cancelled");
+		return true;
+	}
+	let cloned;
+	try { cloned = stack.clone(); } catch (_) { cancelPick(player, "shopkeeper.ui.pick.noitem"); return true; }
+	pendingPicks.delete(k);
+	mc.system.run(() => {
+		if (!isPlayerValid(player)) return;
+		try {
+			if (typeof pick.onDone === 'function') pick.onDone(cloned);
+			sendTitle(player, "shopkeeper.ui.pick.success");
+		} catch (e) {
+			log.err("ui", e, { action: "pick.onDone", target: pick.target || "callback" });
+		}
+	});
+	return true;
+}
+
+/** Duong huy thu dong: doi hotbar / het han 30s (khong can event nao). */
+mc.system.runInterval(() => {
+	const now = mc.system.currentTick;
+	// Don cờ de-dup cu (tranh Map phinh dan theo thoi gian).
+	for (const [k, tick] of lastPickTick) if (tick < now) lastPickTick.delete(k);
+	if (pendingPicks.size === 0) return;
+	for (const p of mc.world.getPlayers()) {
+		const k = pickKeyOf(p);
+		const pick = pendingPicks.get(k);
+		if (!pick) continue;
+		if (now > pick.expiresTick) { cancelPick(p, "shopkeeper.ui.pick.timeout"); continue; }
+		if (pick.startedSlot != null && p.selectedSlotIndex !== pick.startedSlot) cancelPick(p, "shopkeeper.ui.pick.cancelled");
+	}
+}, 10);
+
+mc.world.beforeEvents.playerLeave.subscribe(ev => {
+	const k = pickKeyOf(ev.player);
+	pendingPicks.delete(k);
+	lastPickTick.delete(k);
+	craftBackMap.delete(ev.player);
+});
+
+function beginIngredientPick(player, rootName, tradeNode, link, slot, backToList) {
+	if (slot < 1 || slot > tradeIngredientCount(tradeNode)) return;
+	beginItemPick(player, {
+		target: "ingredient",
+		slot,
+		onDone: (item) => {
+			const storageName = tradeNode.storage ?? rootName;
+			const offset = tradeNode.storageOffset || 0;
+			Storage.set(player, storageName, offset + slot, item);
+			mc.system.run(() => { if (typeof backToList === 'function') backToList(); });
+		}
+	});
+}
+
+/* ---------------------------------------------------------------------
+ * Chi tiet vat pham
+ * ------------------------------------------------------------------- */
+function buildItemDetailRaw(item) {
+	if (!item) return [{ translate: "shopkeeper.ui.empty" }];
+	const out = [];
+	out.push({ translate: "shopkeeper.ui.detail.name" }, { text: ": " }, ...getItemNameRawtext(item), { text: "\n" });
+	out.push({ translate: "shopkeeper.ui.detail.id" }, { text: ": " + String(item.typeId ?? "?") + "§r\n" });
+	out.push({ translate: "shopkeeper.ui.detail.amount" }, { text: ": §e" + String(item.amount ?? 1) + "§r\n" });
+	try {
+		const d = item.getComponent && item.getComponent("minecraft:durability");
+		if (d) out.push({ translate: "shopkeeper.ui.detail.durability" }, { text: `: ${d.damage} / ${d.maxDurability}§r\n` });
+	} catch (_) {}
+	try {
+		const ench = getEnchantmentInfo(item);
+		if (ench.hasEnchants) {
+			out.push({ translate: "shopkeeper.ui.detail.enchants" }, { text: ": " });
+			for (let i = 0; i < ench.enchantList.length; i++) {
+				out.push(...ench.enchantList[i].rawtext);
+				if (i < ench.enchantList.length - 1) out.push({ text: ", " });
+			}
+			out.push({ text: "\n" });
+		}
+	} catch (_) {}
+	try {
+		const lore = item.getLore ? item.getLore() : (item.lore || []);
+		if (lore && lore.length) {
+			out.push({ translate: "shopkeeper.ui.detail.lore" }, { text: ":\n" });
+			for (const l of lore) out.push({ text: String(l) + "§r\n" });
+		}
+	} catch (_) {}
+	try {
+		const dp = item.getDynamicProperties ? item.getDynamicProperties() : [];
+		if (dp && dp.length) out.push({ text: `${dp.length} dynamic properties§r\n` });
+	} catch (_) {}
+	return out;
+}
+
+/** Tom tat thong tin item ngay tren nut/body — khong can bam vao xem chi tiet. */
+function buildItemInlineRaw(item) {
+	if (!item) return [];
+	const out = [];
+	out.push({ translate: "shopkeeper.ui.detail.amount" }, { text: `: §e${item.amount ?? 1}§r` });
+	try {
+		const d = item.getComponent && item.getComponent("minecraft:durability");
+		if (d && Number(d.maxDurability) > 0) out.push({ text: " · " }, { translate: "shopkeeper.ui.detail.durability" }, { text: `: ${d.damage} / ${d.maxDurability}§r` });
+	} catch (_) {}
+	try {
+		const ench = getEnchantmentInfo(item);
+		if (ench.hasEnchants) {
+			if (out.length) out.push({ text: " · " });
+			out.push({ translate: "shopkeeper.ui.detail.enchants" }, { text: ": " });
+			for (let i = 0; i < ench.enchantList.length; i++) {
+				out.push(...ench.enchantList[i].rawtext);
+				if (i < ench.enchantList.length - 1) out.push({ text: ", " });
+			}
+		}
+	} catch (_) {}
+	try {
+		const lore = item.getLore ? item.getLore() : (item.lore || []);
+		if (lore && lore.length) {
+			if (out.length) out.push({ text: " · " });
+			out.push({ translate: "shopkeeper.ui.detail.lore" }, { text: ": " + lore.map(l => String(l)).join(" | ") + "§r" });
+		}
+	} catch (_) {}
+	if (!out.length) out.push({ text: "—" });
+	return out;
+}
+
+function itemContents(item, storageName, slot) {
+	const out = [];
+	try {
+		if (String(item.typeId).includes("shulker_box")) {
+			const cached = loadShulkerCache(storageName, slot);
+			if (cached && cached.items) for (const c of cached.items) if (c) out.push(c);
+		}
+	} catch (_) {}
+	try {
+		const inv = item.getComponent && item.getComponent("minecraft:inventory");
+		if (inv && inv.container) {
+			for (let i = 0; i < inv.container.size; i++) {
+				const it = inv.container.getItem(i);
+				if (it) out.push(it);
+			}
+		}
+	} catch (_) {}
+	return out;
+}
+
+function contentListUi(player, contents, back) {
+	const actions = navActions({ back });
+	for (let i = 0; i < contents.length; i++) {
+		const it = _wrapDisplay(contents[i]);
+		actions.push({
+			label: { rawtext: [{ text: `[${i + 1}] ` }, ...getItemNameRawtext(it)] },
+			icon: resolveIcon(it.typeId, hasGlint(it)),
+			run: () => itemDetailUi(player, { item: it, back: () => contentListUi(player, contents, back) })
+		});
+	}
+	showActionList(player, { translate: "shopkeeper.ui.detail.inside" }, null, actions, "contentListUi");
+}
+
+function itemDetailUi(player, opts) {
+	const item = opts.item ? _wrapDisplay(opts.item) : null;
+	const title = {
+		rawtext: [
+			{ translate: "shopkeeper.ui.detail.title" },
+			{ text: " · " },
+			...(item ? getItemNameRawtext(item) : [{ text: "?" }])
+		]
+	};
+	const actions = navActions({ back: opts.back || null });
+	const contents = item ? itemContents(item, opts.storageName, opts.slot) : [];
+	if (contents.length) {
+		actions.push({
+			label: { translate: "shopkeeper.ui.detail.view_inside" },
+			icon: "minecraft:chest",
+			run: () => contentListUi(player, contents, () => itemDetailUi(player, opts))
+		});
+	}
+	if (opts.ingredientIndex != null) {
+		const idx = opts.ingredientIndex;
+		const backToList = () => ingredientListUi(
+			player, opts.rootName, opts.tradeNode, opts.link,
+			opts.listPage ?? Math.floor((idx - 1) / ACTIONFORM_PAGE_SIZE)
+		);
+		if (player.hasTag("admin")) {
+			actions.push({
+				label: {
+					translate: item ? "shopkeeper.ui.ingredient.replace" : "shopkeeper.ui.ingredient.set",
+					with: [String(idx)]
+				},
+				icon: "textures/ui/editIcon",
+				run: () => beginIngredientPick(player, opts.rootName, opts.tradeNode, opts.link, idx, backToList)
+			});
+			if (item) actions.push({
+				label: { translate: "shopkeeper.ui.ingredient.remove", with: [String(idx)] },
+				icon: "textures/ui/cancel",
+				run: () => {
+					const storageName = opts.tradeNode.storage ?? opts.rootName;
+					const offset = opts.tradeNode.storageOffset || 0;
+					Storage.set(player, storageName, offset + idx, undefined);
+					sendTitle(player, "shopkeeper.ingredient.deleted");
+					mc.system.run(backToList);
+				}
+			});
+		}
+	}
+	showActionList(player, title, { rawtext: buildItemDetailRaw(item) }, actions, "itemDetailUi");
+}
+
+/* ---------------------------------------------------------------------
+ * Danh sach nguyen lieu: danh so lien tuc, 8/trang, header o dau
+ * ------------------------------------------------------------------- */
+function ingredientListUi(player, rootName, tradeNode, link, page = 0) {
+	const storageName = tradeNode.storage ?? rootName;
+	const offset = tradeNode.storageOffset || 0;
+	const nSlots = tradeIngredientCount(tradeNode);
+	// Đọc đúng 1 block (sell + ingredients) qua live cache thay vì quét cả
+	// 10 box x 255 slot. getBlock giữ quy ước của getAll (undefined = trống).
+	const block = Storage.getBlock(player, storageName, offset, nSlots + 1);
+	const items = [];
+	for (let i = 1; i <= nSlots; i++) {
+		items.push(block[i] ?? null);
+	}
+	// Quy tac 4.5: chi hien slot co nguyen lieu (loc o tang hien thi, khong doi
+	// nSlots/tradeIngredientCount). idx giu so slot goc de beginIngredientPick
+	// va Storage.set dung offset co dinh.
+	const filled = items.map((mat, i) => ({ mat, idx: i + 1, pos: items.slice(0, i).filter(Boolean).length })).filter(x => x.mat);
+	const maxPage = Math.max(0, Math.ceil(Math.max(1, filled.length) / ACTIONFORM_PAGE_SIZE) - 1);
+	page = Math.max(0, Math.min(page, maxPage));
+	const playerInv = player.getComponent("minecraft:inventory").container;
+	const avail = {};
+	for (let i = 0; i < (playerInv.size ?? 36); i++) {
+		const it = playerInv.getItem(i);
+		if (!it) continue;
+		const k = itemKeyOf(it);
+		avail[k] = (avail[k] || 0) + (it.amount ?? 0);
+	}
+	let enough = 0, lacking = 0;
+	for (const mat of items) {
+		if (!mat) continue;
+		const k = itemKeyOf(mat);
+		const required = ingredientAmount(mat);
+		const has = avail[k] || 0;
+		avail[k] = Math.max(0, has - required);
+		if (required <= has) enough++; else lacking++;
+	}
+	const actions = navActions({
+		back: () => enhancedTradeUi(player, rootName, tradeNode, link),
+		prev: page > 0 ? () => ingredientListUi(player, rootName, tradeNode, link, page - 1) : null,
+		next: page < maxPage ? () => ingredientListUi(player, rootName, tradeNode, link, page + 1) : null
+	});
+	for (let i = page * ACTIONFORM_PAGE_SIZE; i < Math.min(filled.length, (page + 1) * ACTIONFORM_PAGE_SIZE); i++) {
+		const { mat, idx } = filled[i];
+		const label = {
+			rawtext: [
+				{ text: `[${i + 1}] ` },
+				...getItemNameRawtext(mat)
+			]
+		};
+		label.rawtext.push({ text: "\n" }, ...buildItemInlineRaw(_wrapDisplay(mat)));
+		actions.push({
+			label,
+			icon: resolveIcon(mat.typeId, hasGlint(mat)),
+			run: () => itemDetailUi(player, {
+				item: _wrapDisplay(mat),
+				storageName,
+				slot: offset + idx,
+				rootName, tradeNode, link,
+				ingredientIndex: idx,
+				listPage: page,
+				back: () => ingredientListUi(player, rootName, tradeNode, link, page)
+			})
+		});
+	}
+	// Giu duong dien nguyen lieu cho admin: 1 nut "them" o cuoi danh sach tro thang
+	// toi beginIngredientPick voi slot trong dau tien (khong mo itemDetailUi rong).
+	if (player.hasTag("admin") && filled.length < nSlots) {
+		const emptyIdx = items.findIndex(m => !m) + 1;
+		actions.push({
+			label: { translate: "shopkeeper.ui.ingredient.add" },
+			icon: "textures/ui/color_plus",
+			run: () => beginIngredientPick(player, rootName, tradeNode, link, emptyIdx,
+				() => ingredientListUi(player, rootName, tradeNode, link, Math.floor(filled.length / ACTIONFORM_PAGE_SIZE)))
+		});
+	}
+	showActionList(
+		player,
+		{ rawtext: [{ translate: "shopkeeper.ui.ingredient.title" }, { text: ` (${page + 1}/${maxPage + 1})` }] },
+		{ translate: "shopkeeper.ui.ingredient.summary", with: [String(filled.length), String(enough), String(lacking)] },
+		actions,
+		"ingredientListUi"
+	);
+}
+
+function deleteTradeFromCraft(player, rootName, tradeNode, link, sellItem, storageName) {
+	const off = tradeNode.storageOffset || 0;
+	// 1 ref = 1 block (do dai bien doi). Khong push 1 ref moi slot vi
+	// clearStorageRefs se xoa blockSize slot TUNG offset -> lan sang trade ke tiep.
+	const refs = [{ storage: storageName, offset: off, blockSize: tradeBlockSize(tradeNode) }];
+	deleteChoiceForm(player, {
+		refs,
+		bodyKey: "shopkeeper.ui.delete.trade.body",
+		bodyParams: [getItemDisplayName(sellItem)],
+		onConfirmed: () => removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, storageName),
+		// Q4: "Lay ve tui" = tra thang vao inventory (khong qua Mailbox),
+		// xoa block storage roi moi splice node. Truoc day fallback sang
+		// onConfirmed -> item bi reserve vao Mailbox, nguoi choi khong thay.
+		onReturn: () => {
+			returnRefsToPlayer(player, refs);
+			clearStorageRefs(player, refs);
+			const root = loadTradeRoot(rootName);
+			if (root) {
+				const parent = getNode(root, link);
+				if (parent && parent.children) {
+					const idx = parent.children.findIndex(c => c && c.namespace === tradeNode.namespace);
+					if (idx !== -1) {
+						parent.children.splice(idx, 1);
+						if (!saveTradeRoot(rootName, root)) sendTitle(player, "shopkeeper.policy.save.failed");
+					}
+				}
+			}
+			sendItemTitle(player, "shopkeeper.deleted", sellItem);
+			const rootAfterDel = loadTradeRoot(rootName);
+			if (!isItemShopRoot(rootAfterDel)) folderUi(player, rootName, getParentLink(link));
+		},
+		onCancel: () => mc.system.run(() => enhancedTradeUi(player, rootName, tradeNode, link)),
+		onDismiss: () => {}   // nut X: dong im lang, khong mo lai Craft
+	});
+}
+
 
 function _isUserCancelled(error) {
 	const value = String(error?.message || "").toLowerCase();
@@ -1671,7 +2286,51 @@ function getItemNameRawtext(item) {
 	return [{ text: "Unknown" }];
 }
 
-function selectItemUi(player, shopId, link) {
+function selectItemUi(player, shopId, link) { return isActionFormMode(mc.world) ? selectItemUi_AF(player, shopId, link) : selectItemUi_Chest(player, shopId, link); }
+
+function selectItemUi_AF(player, shopId, link) {
+	log.open("selectItemUi", { player: player.name, shopId, link });
+	// ActionForm edition: KHONG mo form chon tu inventory. Admin cam item tren
+	// tay roi giu / right click -> beforeEvents.itemUse tra ve item can set.
+	// Cancel (sneak / doi slot / tay khong / timeout / tool) = dong im lang.
+	beginItemPick(player, {
+		target: "sell",
+		onDone: (item) => {
+			const data = loadTradeRoot(shopId);
+			if (!data) return;
+			let ch;
+			if (data.shop_type === "item" && data.children && data.children.length > 0) {
+				ch = data.children[0];
+				ch.type = "item";
+				ch.namespace = shopId;
+				ch.display_name = getItemDisplayName(item);
+				ch.storage = shopId;
+				if (ch.storageOffset === undefined) ch.storageOffset = 0;
+			} else {
+				ch = {
+					type: "item",
+					namespace: shopId,
+					display_name: getItemDisplayName(item),
+					storage: shopId,
+					storageOffset: 0,
+					ingredientSlots: TRADE_INGREDIENT_SLOTS
+				};
+				if (!data.children) data.children = [];
+				data.children.push(ch);
+			}
+			if (ch.storageOffset === undefined) ch.storageOffset = 0;
+			if (!ch.tradeId) ch.tradeId = newTradeId();
+			if (!ch.offerPolicyId) ch.offerPolicyId = "default";
+			saveTradeRoot(shopId, data);
+			Storage.set(player, shopId, ch.storageOffset + 0, item.clone());
+			sendTitle(player, "shopkeeper.item.added");
+			// Delay de Storage.set kip flush truoc khi UI doc getAll.
+			mc.system.run(() => openCraft(player, shopId, ch, "", null));
+		}
+	});
+}
+
+function selectItemUi_Chest(player, shopId, link) {
 	log.open("selectItemUi", { player: player.name, shopId, link });
 	selectItemFromInventory(player, null, (invIndex) => {
 		if (invIndex === null) {
@@ -1768,7 +2427,33 @@ mc.world.beforeEvents.playerInteractWithBlock.subscribe(ev => {
 	}, 1);
 });
 
-function storeImportedTrade(player, rootName, link, items, setSlot) {
+function storeImportedTrade(player, rootName, link, items, setSlot) { return isActionFormMode(mc.world) ? storeImportedTrade_AF(player, rootName, link, items, setSlot) : storeImportedTrade_Chest(player, rootName, link, items, setSlot); }
+
+function storeImportedTrade_AF(player, rootName, link, items, setSlot) {
+	if (!player.hasTag("admin") || !items?.[0]) return;
+	const root = loadTradeRoot(rootName);
+	const node = root && getNode(root, link);
+	if (!node) return;
+	const offset = getFreeOffset(root, TRADE_BLOCK_NEW, rootName);
+	if (offset + TRADE_BLOCK_NEW - 1 > STORAGE_MAX_SLOT) return sendTitle(player, "shopkeeper.storage.full");
+	let trade;
+	if (setSlot !== undefined) {
+		if (!node.children) node.children = [];
+		if (node.children.some(child => child.slot === setSlot)) return;
+		trade = { type: "item", slot: setSlot, namespace: nextChildNamespace(node.children, "trade"), tradeId: newTradeId(), offerPolicyId: "default", display_name: getItemDisplayName(items[0]), storage: rootName, storageOffset: offset, ingredientSlots: TRADE_INGREDIENT_SLOTS };
+		node.children.push(trade);
+	} else {
+		trade = { type: "item", namespace: nextChildNamespace(node.children, "trade"), tradeId: newTradeId(), offerPolicyId: "default", display_name: getItemDisplayName(items[0]), storage: rootName, storageOffset: offset, ingredientSlots: TRADE_INGREDIENT_SLOTS };
+		node.children = node.children || [];
+		node.children.push(trade);
+	}
+	if (!saveTradeRoot(rootName, root)) return;
+	const storageName = trade.storage ?? rootName;
+	for (let i = 0; i < tradeBlockSize(trade); i++) Storage.set(player, storageName, offset + i, items[i]?.clone());
+	sendTitle(player, "shopkeeper.trade.item.created");
+}
+
+function storeImportedTrade_Chest(player, rootName, link, items, setSlot) {
 	if (!player.hasTag("admin") || !items?.[0]) return;
 	const root = loadTradeRoot(rootName);
 	const node = root && getNode(root, link);
@@ -1794,14 +2479,90 @@ function storeImportedTrade(player, rootName, link, items, setSlot) {
 	sendTitle(player, "shopkeeper.trade.item.created");
 }
 
-function importFolderUi(player, rootName, link, items, page = 0, back = null) {
+function importFolderUi(player, rootName, link, items, page = 0, back = null) { return isActionFormMode(mc.world) ? importFolderUi_AF(player, rootName, link, items, page, back) : importFolderUi_Chest(player, rootName, link, items, page, back); }
+
+function importFolderUi_AF(player, rootName, link, items, page = 0, back = null) {
 	const root = loadTradeRoot(rootName);
 	const node = root && getNode(root, link);
 	if (!node) return;
 	const children = node.children || [];
 	const maxPage = Math.max(0, Math.ceil(children.length / 28) - 1);
 	page = Math.max(0, Math.min(page, maxPage));
-	if (isActionFormMode(mc.world)) return openActionFormImportFolder(player, rootName, link, items, page, back);
+	const form = new ChestFormData("54").title(maxPage ? `${node.display_name ?? rootName} (${page + 1}/${maxPage + 1})` : node.display_name ?? rootName);
+	applyFolderPattern(form);
+	const inventory = player.getComponent("minecraft:inventory")?.container;
+	const inventoryCounts = new Map();
+	if (inventory) for (let i = 0; i < inventory.size; i++) {
+		const item = inventory.getItem(i);
+		if (item) {
+			const key = JSON.stringify(normalizeItem(item));
+			inventoryCounts.set(key, (inventoryCounts.get(key) || 0) + item.amount);
+		}
+	}
+	// Hoist khỏi vòng lặp con: namespace phụ thuộc root + ngày, không đổi theo từng child.
+	const dailyNamespace = getDailySpecialNamespace(rootName, root);
+	for (let i = page * 28; i < Math.min(children.length, (page + 1) * 28); i++) {
+		const child = children[i];
+		const row = Math.floor((i - page * 28) / 7) + 1;
+		const col = (i - page * 28) % 7 + 1;
+		const slot = row * 9 + col;
+		if (child.type === "category" || child.type === "folderSet") {
+			form.button(slot, child.display_name ?? child.namespace, child.sub_name || "", child.texture || (child.type === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest"), 1, 0, child.glint ?? false);
+		} else if (child.type === "item") {
+			const storage = child.storage ?? rootName;
+			const offset = child.storageOffset || 0;
+			const all = Storage.getDisplayData(storage) || {};
+			const sell = _wrapDisplay(all[String(offset)]);
+			if (sell) {
+				const lore = getDisplayLore(sell, storage, offset);
+				lore.rawtext.push({ text: "\n" }, ...stockDisplay(rootName, root, child).rawtext);
+				const localCounts = new Map(inventoryCounts);
+				const childPath = link ? `${link}/${child.namespace}` : child.namespace;
+				const reduction = effectiveReduction(player, rootName, root, child, childPath, dailyNamespace);
+				for (let i = 1; i <= tradeIngredientCount(child); i++) {
+					const ingredient = _wrapDisplay(all[String(offset + i)]);
+					if (!ingredient) continue;
+					const key = JSON.stringify(normalizeItem(ingredient));
+					const required = discountedAmount(ingredient.amount ?? 1, reduction);
+					const available = localCounts.get(key) || 0;
+					const missing = Math.max(0, required - available);
+					localCounts.set(key, Math.max(0, available - required));
+					lore.rawtext.push(...getStatusRaw({ ...ingredient, amount: required }, missing).rawtext);
+				}
+				form.button(slot, getItemDisplayName(sell), lore, sell.typeId, sell.amount ?? 1, getDisplayDurability(sell), hasGlint(sell));
+			}
+		}
+	}
+	if (back) form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
+	form.button(49, "✓", { translate: "shopkeeper.tool.import.apply" }, "textures/ui/confirm", 1);
+	form.button(51, { translate: "shopkeeper.tool.import.cancel" }, { translate: "shopkeeper.tool.import.cancel" }, "textures/ui/cancel", 1);
+	if (page > 0) form.button(45, { translate: "shopkeeper.prevpage" }, { rawtext: [{ translate: "shopkeeper.prevpage.hint" }] }, "textures/ui/arrow_left", 1);
+	if (page < maxPage) form.button(53, { translate: "shopkeeper.nextpage" }, { rawtext: [{ translate: "shopkeeper.nextpage.hint" }] }, "textures/ui/arrow_right", 1);
+	_guardForm(form.show(player).then(res => {
+		if (res.canceled) return;
+		if (res.selection === 51) return;
+		if (res.selection === 49) { storeImportedTrade(player, rootName, link, items); return importFolderUi(player, rootName, link, items, page, back); }
+		if (res.selection === 47 && back) return back();
+		if (res.selection === 45 && page > 0) return importFolderUi(player, rootName, link, items, page - 1, back);
+		if (res.selection === 53 && page < maxPage) return importFolderUi(player, rootName, link, items, page + 1, back);
+		const row = Math.floor(res.selection / 9), col = res.selection % 9;
+		if (row < 1 || row > 4 || col < 1 || col > 7) return;
+		const child = children[page * 28 + (row - 1) * 7 + col - 1];
+		if (!child || (child.type !== "category" && child.type !== "folderSet")) return;
+		const next = link ? `${link}/${child.namespace}` : child.namespace;
+		const parent = () => importFolderUi(player, rootName, link, items, page, back);
+		// folderSet cu cung duoc import nhu mot thu muc thuong (bo luoi slot).
+		importFolderUi(player, rootName, next, items, 0, parent);
+	}), "toolImportFolderUi");
+}
+
+function importFolderUi_Chest(player, rootName, link, items, page = 0, back = null) {
+	const root = loadTradeRoot(rootName);
+	const node = root && getNode(root, link);
+	if (!node) return;
+	const children = node.children || [];
+	const maxPage = Math.max(0, Math.ceil(children.length / 28) - 1);
+	page = Math.max(0, Math.min(page, maxPage));
 	const form = new ChestFormData("54").title(maxPage ? `${node.display_name ?? rootName} (${page + 1}/${maxPage + 1})` : node.display_name ?? rootName);
 	applyFolderPattern(form);
 	const inventory = player.getComponent("minecraft:inventory")?.container;
@@ -1878,7 +2639,35 @@ function makeImportContext(player, rootName, link, items, back) {
 	};
 }
 
-function beginTradeImport(player, rootName) {
+function beginTradeImport(player, rootName) { return isActionFormMode(mc.world) ? beginTradeImport_AF(player, rootName) : beginTradeImport_Chest(player, rootName); }
+
+function beginTradeImport_AF(player, rootName) {
+	const pending = pendingTradeImports.get(player);
+	if (pending?.phase !== "awaitingShop") return false;
+	pendingTradeImports.delete(player);
+	const { items } = pending;
+	const root = loadTradeRoot(rootName);
+	if (!root) return true;
+	if (isItemShopRoot(root)) {
+		const form = new ActionFormData().title({ translate: "shopkeeper.create.item" })
+			.body({ rawtext: getItemNameRawtext(items[0]) })
+			.button({ translate: "shopkeeper.tool.import.apply" }).button({ translate: "shopkeeper.tool.import.cancel" });
+		_guardForm(form.show(player).then(answer => {
+			if (answer.selection !== 0) return;
+			const node = getNode(root, "");
+			const trade = (node.children || []).find(child => child.type === "item");
+			if (trade) {
+				const offset = trade.storageOffset || 0;
+				for (let i = 0; i < tradeBlockSize(trade); i++) Storage.set(player, trade.storage ?? rootName, offset + i, items[i]?.clone());
+				trade.display_name = getItemDisplayName(items[0]);
+				if (saveTradeRoot(rootName, root)) sendTitle(player, "shopkeeper.sellitem.changed");
+			} else storeImportedTrade(player, rootName, "", items);
+		}), "toolImportItemShop");
+	} else importFolderUi(player, rootName, "", items);
+	return true;
+}
+
+function beginTradeImport_Chest(player, rootName) {
 	const pending = pendingTradeImports.get(player);
 	if (pending?.phase !== "awaitingShop") return false;
 	pendingTradeImports.delete(player);
@@ -1980,7 +2769,50 @@ function setupNpcUi(player, npc, opts = {}) {
 		}), "shopSetup");
 }
 
-function toolMenuUi(player) {
+function toolMenuUi(player) { return isActionFormMode(mc.world) ? toolMenuUi_AF(player) : toolMenuUi_Chest(player); }
+
+function toolMenuUi_AF(player) {
+	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
+	const importState = pendingTradeImports.get(player);
+	const form = new ActionFormData()
+		.title({ translate: "shopkeeper.tool.menu.title" })
+		.button({ translate: "shopkeeper.tool.menu.spawn_egg" })
+		.button({ translate: "shopkeeper.tool.menu.manager" })
+		.button(importState
+			? { rawtext: [{ translate: "shopkeeper.tool.menu.add_chest" }, { text: "\n" }, { translate: "shopkeeper.tool.menu.cancel_hint" }] }
+			: { translate: "shopkeeper.tool.menu.add_chest" })
+		.button({ translate: "shopkeeper.mailbox.open" })
+		.button({ translate: "shopkeeper.mailbox.admin_title" });
+	_guardForm(form.show(player).then(result => {
+		if (result.canceled) return;
+		if (result.selection === 0) {
+			try {
+				const inventory = player.getComponent("minecraft:inventory")?.container;
+				if (!inventory) return;
+				const result = addItemCountSafe(inventory, new mc.ItemStack("minecraft:npc_spawn_egg", 1), 1);
+				const spawned = spawnLeftovers(player, result.leftovers);
+				if (result.added + spawned !== 1) reportUndeliveredReward(player, "toolMenu.spawnEgg", 1);
+			} catch (error) {
+				log.err("ui", error, { action: "toolMenu.spawnEgg", player: player.name });
+			}
+			return;
+		}
+		if (result.selection === 1) return shopManagerUi(player, 0, "", () => toolMenuUi(player));
+		if (result.selection === 2) {
+			if (pendingTradeImports.has(player)) {
+				pendingTradeImports.delete(player);
+				sendTitle(player, "shopkeeper.tool.import.cancelled");
+			} else {
+				pendingTradeImports.set(player, { phase: "awaitingContainer" });
+				sendTitle(player, "shopkeeper.tool.import.prompt");
+			}
+		}
+		if (result.selection === 3) return openMailboxUi(player, { back: () => toolMenuUi(player) });
+		if (result.selection === 4) return openMailboxAdminUi(player, { back: () => toolMenuUi(player) });
+	}), "toolMenu");
+}
+
+function toolMenuUi_Chest(player) {
 	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
 	const importState = pendingTradeImports.get(player);
 	const form = new ActionFormData()
@@ -2104,7 +2936,49 @@ mc.world.beforeEvents.playerInteractWithEntity.subscribe((ev) => {
 
 });
 
-function createCategory(player, rootName, parentLink, kind = "category") {
+function createCategory(player, rootName, parentLink, kind = "category") { return isActionFormMode(mc.world) ? createCategory_AF(player, rootName, parentLink, kind) : createCategory_Chest(player, rootName, parentLink, kind); }
+
+function createCategory_AF(player, rootName, parentLink, kind = "category") {
+	const defName = "Thư mục mới";
+	const defTex = "minecraft:chest";
+	_guardForm(new ModalFormData()
+		.title({ translate: "shopkeeper.folder.create.title" })
+		.textField({ translate: "shopkeeper.folder.create.name.label" }, "", { defaultValue: defName })
+		.textField({ translate: "shopkeeper.folder.create.subname.label" }, "", { defaultValue: "" })
+		.textField({ translate: "shopkeeper.folder.create.texture.label" }, "", { defaultValue: defTex })
+		.toggle({ translate: "shopkeeper.folder.create.glint.label" }, { defaultValue: false })
+		.show(player)
+		.then(res => {
+			if (res.canceled) return;  // ActionForm edition: X = dong im lang
+			const displayName = res.formValues[0] || defName;
+			const subName = res.formValues[1] || "";
+			const texture = res.formValues[2] || defTex;
+			const glint = !!res.formValues[3];
+			const root = loadTradeRoot(rootName);
+			if (!root) return;
+			const parent = getNode(root, parentLink);
+			if (!parent) return;
+			if (!parent.children) parent.children = [];
+			const namespace = nextChildNamespace(parent.children, "cat");
+			parent.children.push({
+				namespace,
+				type: "category",
+				display_name: displayName,
+				sub_name: subName,
+				texture,
+				glint,
+				children: []
+			});
+			const newLink = parentLink && parentLink.length > 0
+				? parentLink + "/" + namespace
+				: namespace;
+			saveTradeRoot(rootName, root);
+			sendTitle(player, "shopkeeper.folder.created");
+			mc.system.run(() => folderUi(player, rootName, newLink));
+		}), "createCategory");
+}
+
+function createCategory_Chest(player, rootName, parentLink, kind = "category") {
 	const isSet = kind === "folderSet";
 	const defName = isSet ? "Thư mục Set mới" : "Thư mục mới";
 	const defTex = isSet ? "minecraft:ender_chest" : "minecraft:chest";
@@ -2150,34 +3024,53 @@ function createCategory(player, rootName, parentLink, kind = "category") {
 		}), "createCategory");
 }
 
-function getFreeOffset(root, storageName) {
-	if (!root || !root.children) return 0;
-	// Mỗi trade chiếm 10 slot liên tiếp [offset, offset+9]. Chỉ lưu điểm bắt
-	// đầu rồi nhảy stride 10 là chưa đủ: một node có offset lệch (vd 5, do
-	// migrate/import/data cũ) sẽ chiếm [5,14] nhưng không nằm trong các điểm
-	// 0/10/20... bị kiểm tra -> block mới ở 0 ghi đè nguyên liệu của node đó.
-	// Lưu cả đoạn [start,end) rồi tìm khoảng trống đầu tiên đủ 10 slot.
-	const BLOCK = 10;
-	const used = [];
-	function scan(node) {
-		if (node.storageOffset !== undefined &&
-			(storageName === undefined || !node.storage || node.storage === storageName)) {
-			const start = Number(node.storageOffset);
-			if (Number.isFinite(start) && start >= 0) used.push([start, start + BLOCK]);
-		}
-		if (node.children) node.children.forEach(scan);
-	}
-	scan(root);
-	used.sort((a, b) => a[0] - b[0]);
-	let offset = 0;
-	for (const [start, end] of used) {
-		if (offset + BLOCK <= start) break;
-		if (offset < end) offset = Math.ceil(end / BLOCK) * BLOCK;
-	}
-	return offset;
+function getFreeOffset(root, blockSizeOrStorageName = TRADE_BLOCK_LEGACY, storageName) {
+	let blockSize = blockSizeOrStorageName;
+	if (typeof blockSizeOrStorageName === 'string') { storageName = blockSizeOrStorageName; blockSize = TRADE_BLOCK_LEGACY; }
+	const start = allocateTradeOffset(root, blockSize, storageName);
+	return start < 0 ? STORAGE_MAX_SLOT + 1 : start;
 }
 
-function createNewTradeItem(player, name, link) {
+function createNewTradeItem(player, name, link) { return isActionFormMode(mc.world) ? createNewTradeItem_AF(player, name, link) : createNewTradeItem_Chest(player, name, link); }
+
+function createNewTradeItem_AF(player, name, link) {
+	const root = loadTradeRoot(name);
+	if (!root) return;
+	const node = getNode(root, link);
+	if (!node) return;
+	// Use timestamp + small random to reduce collision chance on rapid creation
+	const namespace = "trade_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+	// ActionForm edition: chon item bang BeforeItemUse, khong mo form inventory.
+	beginItemPick(player, {
+		target: "sell",
+		onDone: (item) => {
+			const currentRoot = loadTradeRoot(name) || root;
+			const currentNode = getNode(currentRoot, link) || node;
+			const offset = getFreeOffset(currentRoot, TRADE_BLOCK_NEW, name);
+			if (offset + TRADE_BLOCK_NEW - 1 > STORAGE_MAX_SLOT) {
+				sendTitle(player, "shopkeeper.storage.full");
+				return;
+			}
+			currentNode.children = currentNode.children || [];
+			currentNode.children.push({
+				type: "item",
+				namespace,
+				tradeId: newTradeId(),
+				offerPolicyId: "default",
+				display_name: getItemDisplayName(item),
+				storage: name,
+				storageOffset: offset,
+				ingredientSlots: TRADE_INGREDIENT_SLOTS
+			});
+			saveTradeRoot(name, currentRoot);
+			Storage.set(player, name, offset + 0, item.clone());
+			sendTitle(player, "shopkeeper.trade.item.created");
+			mc.system.run(() => folderUi(player, name, link));
+		}
+	});
+}
+
+function createNewTradeItem_Chest(player, name, link) {
 	const root = loadTradeRoot(name);
 	if (!root) return;
 	const node = getNode(root, link);
@@ -2233,7 +3126,9 @@ function createNewTradeItem(player, name, link) {
 	});
 }
 
-function deleteNodeUI(player, rootName, parentLink) {
+function deleteNodeUI(player, rootName, parentLink) { return isActionFormMode(mc.world) ? deleteNodeUI_AF(player, rootName, parentLink) : deleteNodeUI_Chest(player, rootName, parentLink); }
+
+function deleteNodeUI_AF(player, rootName, parentLink) {
 	const root = loadTradeRoot(rootName);
 	if (!root) return;
 	const parent = getNode(root, parentLink);
@@ -2253,7 +3148,143 @@ function deleteNodeUI(player, rootName, parentLink) {
 		}
 		return String(n);
 	}
-	if (isActionFormMode(mc.world)) return openActionFormDeleteNode(player, rootName, parentLink);
+	const form = new ChestFormData("54").title({ translate: "shopkeeper.delete.title" });
+	applyFolderPattern(form);
+	const children = parent.children;
+	for (let i = 0; i < children.length && i < 28; i++) {
+		const row = Math.floor(i / 7) + 1;
+		const col = (i % 7) + 1;
+		const slot = row * 9 + col;
+		const child = children[i];
+		if (child.type === "category" || child.type === "folderSet") {
+			const defTex = child.type === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest";
+			let loreArr = [];
+			if (typeof child.sub_name === "string" && child.sub_name.length > 0) {
+				loreArr = child.sub_name
+					.split("\n")
+					.map(v => v.trim())
+					.filter(v => v.length > 0);
+			}
+			const loreObj = { rawtext: [] };
+			for (const line of loreArr) {
+				loreObj.rawtext.push({ text: line });
+				loreObj.rawtext.push({ text: "\n" });
+			}
+			loreObj.rawtext.push({ translate: "shopkeeper.delete.click" });
+			form.button(
+				slot,
+				child.display_name ?? child.namespace,
+				loreObj,
+				child.texture ?? defTex,
+				1,
+				0,
+				child.glint ?? false
+			);
+		} else if (child.type === "item") {
+			const storageName = child.storage ?? rootName;
+			const offset = child.storageOffset || 0;
+			const sellItem = Storage.get(player, storageName, offset + 0);
+			if (!sellItem) {
+				form.button(
+					slot,
+					{ translate: "shopkeeper.item.error" },
+					{ rawtext: [{ translate: "shopkeeper.item.notfound" }, { text: "\n" }, { translate: "shopkeeper.delete.click" }] },
+					"minecraft:barrier",
+					1,
+					0,
+					false
+				);
+				continue;
+			}
+			const baseLore = getDisplayLore(sellItem, storageName, 0);
+			const deleteLore = { rawtext: [...baseLore.rawtext] };
+			if (deleteLore.rawtext.length > 0) {
+				deleteLore.rawtext.push({ text: "\n" });
+			}
+			deleteLore.rawtext.push({ translate: "shopkeeper.delete.click" });
+			form.button(
+				slot,
+				getItemDisplayName(sellItem),
+				deleteLore,
+				sellItem.typeId,
+				sellItem.amount ?? 1,
+				getDisplayDurability(sellItem),
+				hasGlint(sellItem)
+			);
+		}
+	}
+	form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (!isPlayerValid(player)) return;
+			if (res.canceled) return;  // ActionForm edition: X = dong im lang
+			const slot = res.selection;
+			if (slot === 47) {
+				mc.system.run(() => folderUi(player, rootName, parentLink));
+				return;
+			}
+		const row = Math.floor(slot / 9);
+		const col = slot % 9;
+		if (row === 0 || row === 5 || col === 0 || col === 8) return;
+		const index = (row - 1) * 7 + (col - 1);
+		if (index < 0 || index >= children.length) return;
+		const child = children[index];
+		if (!child) return;
+		// Trước đây: splice thẳng → item trong subtree bị MẤT SÓT storage vĩnh viễn.
+		// Giờ: subtree có item → hỏi "Xóa luôn | Lấy về túi" (Q4) rồi mới splice.
+		const refs = collectSubtreeStorageRefs(child);
+		const doSplice = () => {
+			children.splice(index, 1);
+			saveTradeRoot(rootName, root);
+			sendTitle(player, "shopkeeper.deleted", [nameToPlain(child.display_name ?? child.namespace)]);
+			if (parent.children && parent.children.length > 0) {
+				mc.system.run(() => deleteNodeUI(player, rootName, parentLink));
+			} else {
+				mc.system.run(() => folderUi(player, rootName, parentLink));
+			}
+		};
+		if (refs.length > 0) {
+			deleteChoiceForm(player, {
+				refs,
+				bodyKey: "shopkeeper.folderset.delete.choice.node.body",
+				bodyParams: [child.display_name ?? child.namespace, String(refs.length)],
+				onConfirmed: doSplice,
+				// Q4: "Lay ve tui" phai that su tra item ROI xoa storage ROI splice node.
+				// Truoc day fallback sang onConfirmed -> item mat o storage.
+				onReturn: () => {
+					returnRefsToPlayer(player, refs);
+					clearStorageRefs(player, refs);
+					doSplice();
+				},
+				onCancel: () => mc.system.run(() => deleteNodeUI(player, rootName, parentLink))
+			});
+			return;
+		}
+		doSplice();
+		}), "deleteNodeUI");
+	});  // close the system.run wrapper for form.show
+}
+
+function deleteNodeUI_Chest(player, rootName, parentLink) {
+	const root = loadTradeRoot(rootName);
+	if (!root) return;
+	const parent = getNode(root, parentLink);
+	if (!parent || !parent.children || parent.children.length === 0) {
+		sendTitle(player, "shopkeeper.delete.noitems");
+		return;
+	}
+	function nameToPlain(n) {
+		if (typeof n === "string") return n;
+		if (n && n.rawtext && Array.isArray(n.rawtext)) {
+			let out = "";
+			for (const p of n.rawtext) {
+				if (typeof p.text === "string") out += p.text;
+				else if (typeof p.translate === "string") out += p.translate;
+			}
+			return out.trim();
+		}
+		return String(n);
+	}
 	const form = new ChestFormData("54").title({ translate: "shopkeeper.delete.title" });
 	applyFolderPattern(form);
 	const children = parent.children;
@@ -2481,15 +3512,13 @@ function returnRefsToPlayer(player, refs) {
 		if (!byStorage.has(r.storage)) byStorage.set(r.storage, []);
 		byStorage.get(r.storage).push(r);
 	}
-	for (const [storageName, storageRefs] of byStorage) {
-		// Không được coi UNAVAILABLE/CONFLICT là rỗng rồi xoá ref của shop khác.
-		const all = storageReadForUi(player, storageName);
-		if (!all) continue;
-		for (const r of storageRefs) {
-			const offset = r.offset;
-			const span = Number.isInteger(r.blockSize) && r.blockSize > 0 ? Math.min(r.blockSize, 10) : 10;
-			for (let s = 0; s < span; s++) {
-				const item = all[offset + s];
+	for (const [storageName, offsets] of byStorage) {
+		for (const ref of offsets) {
+			const size = ref.blockSize ?? TRADE_BLOCK_LEGACY;
+			// Đọc đúng block của ref qua live cache, không quét cả 2.550 slot.
+			const block = Storage.getBlock(player, storageName, ref.offset, size);
+			for (let s = 0; s < size; s++) {
+				const item = block[s];
 				if (!item) continue;
 				try {
 					const result = addItemCountSafe(inv, item, item.amount ?? 1);
@@ -2497,7 +3526,7 @@ function returnRefsToPlayer(player, refs) {
 					const missing = result.failed + result.uncertain + result.leftovers.reduce((n, stack) => n + stack.amount, 0) - spawned;
 					if (missing) reportUndeliveredReward(player, "returnRefsToPlayer", missing);
 				} catch (e) {
-					log.err("flow", e, { action: "returnRefsToPlayer", storageName, offset });
+					log.err("flow", e, { action: "returnRefsToPlayer", storageName, offset: ref.offset });
 				}
 			}
 		}
@@ -2509,8 +3538,8 @@ function clearStorageRefs(player, refs) {
 	if (!refs || refs.length === 0) return;
 	for (const r of refs) {
 		if (!r || typeof r.storage !== "string") continue;
-		const span = Number.isInteger(r.blockSize) && r.blockSize > 0 ? Math.min(r.blockSize, 10) : 10;
-		for (let s = 0; s < span; s++) {
+		const size = r.blockSize ?? TRADE_BLOCK_LEGACY;
+		for (let s = 0; s < size; s++) {
 			try { Storage.set(player, r.storage, r.offset + s, undefined); } catch (_) { }
 		}
 	}
@@ -2520,7 +3549,34 @@ function clearStorageRefs(player, refs) {
  * ActionForm dùng chung cho luồng xóa: [Xóa luôn | Lấy về túi | Hủy] (Q4).
  * Chỉ hiện nút "Lấy về túi" khi subtree thực sự có item.
  */
-function deleteChoiceForm(player, opts) {
+function deleteChoiceForm(player, opts) { return isActionFormMode(mc.world) ? deleteChoiceForm_AF(player, opts) : deleteChoiceForm_Chest(player, opts); }
+
+function deleteChoiceForm_AF(player, opts) {
+	const refs = opts.refs || [];
+	const hasItems = refs.length > 0;
+	const bodyParams = (opts.bodyParams || []).map(value => {
+		if (value && typeof value === "object" && (value.rawtext || value.text || value.translate)) return value;
+		return { text: String(value ?? "") };
+	});
+	// ActionForm edition: Back o dau, nut X (cancel) = dong im lang.
+	const actions = navActions({ back: opts.onCancel });
+	actions.push({
+		label: { translate: "shopkeeper.ui.delete.hard" },
+		icon: "textures/ui/trash",
+		run: opts.onConfirmed
+	});
+	if (hasItems) actions.push({
+		label: { translate: "shopkeeper.ui.delete.return" },
+		icon: "textures/ui/icon_recipe_item",
+		run: opts.onReturn || opts.onConfirmed
+	});
+	showActionList(player,
+		{ translate: "shopkeeper.ui.delete.title" },
+		{ rawtext: [{ translate: opts.bodyKey, with: { rawtext: bodyParams } }] },
+		actions, "deleteChoiceForm");
+}
+
+function deleteChoiceForm_Chest(player, opts) {
 	const refs = opts.refs || [];
 	const hasItems = refs.length > 0;
 	const bodyParams = (opts.bodyParams || []).map(value => {
@@ -2585,6 +3641,8 @@ function chooseFolderKindUi(player, rootName, link) {
 /**
  * Cầu nối cho module folderSetUi (tránh circular import).
  * Module này cần một số hàm/logic của main.js — inject qua context.
+ * `openActionFormFolder` chỉ còn là bí danh: folderSetUi.js (đóng băng) vẫn
+ * hỏi key đó, nay chuyển thẳng vào dispatcher folderUi.
  */
 setFolderSetContext({
 	loadTradeRoot,
@@ -2592,7 +3650,7 @@ setFolderSetContext({
 	getNode,
 	getParentLink,
 	isActionFormMode,
-	openActionFormFolder,
+	openActionFormFolder: (player, rootName, link, page) => folderUi(player, rootName, link, page),
 	folderUi,
 	enhancedTradeUi,
 	selectItemFromInventory,
@@ -2667,7 +3725,251 @@ function takeFolderTradeBack(player, rootName, tradeNode, link) {
 }
 
 
-function folderUi(player, name, link, requestedPage, parentPage) {
+function folderUi(player, name, link, requestedPage, parentPage) { return isActionFormMode(mc.world) ? folderUi_AF(player, name, link, requestedPage, parentPage) : folderUi_Chest(player, name, link, requestedPage, parentPage); }
+
+function folderUi_AF(player, name, link, requestedPage, parentPage) {
+	link = typeof link === "string" ? link : "";
+	log.open("folderUi", { player: player.name, name, link });
+	const root = loadTradeRoot(name);
+	if (!root) {
+		log.w("ui", "folderUi: no trade root", { name });
+		return;
+	}
+	const node = getNode(root, link);
+	if (!node) {
+		log.w("ui", "folderUi: node not found", { name, link });
+		return;
+	}
+	log.d("ui", "folderUi node", { type: node.type, children: (node.children || []).length });
+
+	if (node.type === "item") {
+		const backLink = getParentLink(link);
+		// Craft mo tu 1 nhanh UI (folder) -> CO Back ve dung man hinh do.
+		openCraft(player, name, node, backLink, () => folderUi(player, name, backLink));
+		return;
+	}
+
+	// Strict separation: for "Vật phẩm" (item) shop root (even with 0 children after remove), 
+	// always avoid folder/list UI. Redirect to craft or (for admin) to item selection.
+	// This ensures item type never shows thư mục interface.
+	if (link === "" && isItemShopRoot(root)) {
+		const ch = (root.children || [])[0];
+		if (ch && ch.type === "item") {
+			// Shop Vat pham mo thang -> KHONG co Back.
+			openCraft(player, name, ch, "", null);
+			return;
+		} else if (player.hasTag("admin")) {
+			// Admin on empty item shop: show selection UI instead of empty folder list
+			selectItemUi(player, name);
+			return;
+		}
+		// Non-admin on empty: fall through to empty list (shouldn't normally happen due to interact logic)
+	}
+
+	let shopTitle = node.display_name ?? name;
+	// Note: for pure "Vật phẩm" roots we redirect before reaching here (see isItemShopRoot guard above).
+	// No need for special [Vật phẩm] prefix in this path.
+	const form = new ChestFormData("54").title(shopTitle);
+	applyFolderPattern(form);
+	const children = node.children || [];
+	const requested = resolveFolderUiPage(player, name, link, requestedPage, parentPage);
+	const pageWindow = folderPageWindow(children, requested.page);
+	const page = pageWindow.page;
+	parentPage = requested.parentPage;
+	rememberFolderUiPage(player, name, link, page, parentPage);
+	const dailyNamespace = getDailySpecialNamespace(name, root);
+	// Cache Storage.getAll per storageName — tránh đọc entity 28 lần khi render 1 page
+	const _storageCache = new Map();
+	const _getStorage = (sn) => {
+		if (!_storageCache.has(sn)) _storageCache.set(sn, Storage.getDisplayData(sn));
+		return _storageCache.get(sn);
+	};
+	const _wrapCache = new Map();
+	const _getWrapped = (sn, offset) => {
+		const key = sn + "@" + offset;
+		const cached = _wrapCache.get(key);
+		if (cached !== undefined) return cached;
+		const all = _getStorage(sn);
+		const data = all[String(offset)];
+		const result = data ? _wrapDisplay(data) : null;
+		_wrapCache.set(key, result);
+		return result;
+	};
+	// Batch inventory scan — 1 lần cho toàn bộ page, thay vì 28 lần
+	const playerInv = player.getComponent("minecraft:inventory").container;
+	const _invMap = new Map();
+	const _getKey = (it) => {
+		if (!it) return null;
+		const n = normalizeItem(it);
+		return JSON.stringify(n);
+	};
+	for (let s = 0; s < (playerInv.size ?? 36); s++) {
+		const invItem = playerInv.getItem(s);
+		if (!invItem) continue;
+		const key = _getKey(invItem);
+		_invMap.set(key, (_invMap.get(key) || 0) + (invItem.amount ?? 0));
+	}
+	for (let i = 0; i < pageWindow.items.length; i++) {
+		const row = Math.floor(i / 7) + 1;
+		const col = (i % 7) + 1;
+		const slot = row * 9 + col;
+		const child = pageWindow.items[i];
+		if (child.type === "category" || child.type === "folderSet") {
+			const defTex = child.type === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest";
+			let loreArr = [];
+			if (typeof child.sub_name === "string" && child.sub_name.length > 0) {
+				loreArr = child.sub_name
+					.split("\n")
+					.map(v => v.trim())
+					.filter(v => v.length > 0);
+			}
+			// ActionForm edition: khong con dong "UI: /scriptevent" trong lore admin.
+			const loreObj = { rawtext: [] };
+			for (let li = 0; li < loreArr.length; li++) {
+				loreObj.rawtext.push({ text: loreArr[li] });
+				if (li < loreArr.length - 1) loreObj.rawtext.push({ text: "\n" });
+			}
+			form.button(
+				slot,
+				child.display_name ?? child.namespace,
+				loreObj,
+				child.texture ?? defTex,
+				1,
+				0,
+				child.glint ?? false
+			);
+			continue;
+		}
+		if (child.type === "item") {
+			if (!player.hasTag("admin") && !isTradeOpen(root, child, player)) continue;
+			const storageName = child.storage ?? name;
+			const offset = child.storageOffset || 0;
+			const sellItem = _getWrapped(storageName, offset + 0);
+			if (!sellItem) {
+				if (player.hasTag("admin")) {
+					// For admin, render a placeholder button; clicking it will trigger selection in enhancedTradeUi
+					form.button(
+						slot,
+						{ translate: "shopkeeper.sellitem.missing" },
+						{ rawtext: [{ translate: "shopkeeper.item.notfound" }, { text: "\n" }, { translate: "shopkeeper.admin.choose.sellitem" }] },
+						"minecraft:barrier",
+						1
+					);
+					continue;
+				}
+				continue;
+			}
+			// ActionForm edition: dong 2 cua nut = "Du / Khong du nguyen lieu".
+			// Khong con liet ke tung nguyen lieu (xem UI Craft / Danh sach NL).
+			const nSlots = tradeIngredientCount(child);
+			const childPath = link ? `${link}/${child.namespace}` : child.namespace;
+			const reduction = effectiveReduction(player, name, root, child, childPath, dailyNamespace);
+			const _localAvail = new Map(_invMap);
+			let allEnough = true;
+			for (let j = 1; j <= nSlots; j++) {
+				const mat = _getWrapped(storageName, offset + j);
+				if (!mat) continue;
+				const key = _getKey(mat);
+				const required = discountedAmount(mat.amount ?? 1, reduction);
+				const available = _localAvail.get(key) || 0;
+				_localAvail.set(key, Math.max(0, available - required));
+				if (required > available) allEnough = false;
+			}
+			const sellLoreObj = {
+				rawtext: [
+					{ translate: allEnough ? "shopkeeper.ui.ingredient.enough_short" : "shopkeeper.ui.ingredient.notenough_short" },
+					{ text: "\n" },
+					...stockDisplay(name, root, child).rawtext
+				]
+			};
+			if (childPath === dailyNamespace) sellLoreObj.rawtext.push({ text: "\n" }, { translate: "shopkeeper.daily.special.label" });
+			// ActionForm edition: bo "UI: /scriptevent" — nut bam da mo Craft / Chi tiet.
+			form.button(
+				slot,
+				getItemDisplayName(sellItem),
+				sellLoreObj,
+				sellItem.typeId,
+				sellItem.amount ?? 1,
+				getDisplayDurability(sellItem),
+				hasGlint(sellItem)
+			);
+		}
+	}
+	if (link.length > 0) {
+		form.button(
+			47,
+			{ translate: "shopkeeper.back" },
+			{ rawtext: [{ translate: "shopkeeper.back.hint" }] },
+			"textures/ui/arrow_left",
+			1
+		);
+	}
+if (page > 0) form.button(45, { translate: "shopkeeper.page.previous" }, { rawtext: [{ translate: "shopkeeper.ui.page", with: [String(page + 1), String(pageWindow.maxPage + 1)] }] }, "textures/ui/arrow_left", 1);
+	if (page < pageWindow.maxPage) form.button(53, { translate: "shopkeeper.page.next" }, { rawtext: [{ translate: "shopkeeper.ui.page", with: [String(page + 1), String(pageWindow.maxPage + 1)] }] }, "textures/ui/arrow_right", 1);
+	if (player.hasTag("admin")) {
+		form.button(48, { translate: "shopkeeper.create.folder" }, { rawtext: [{ translate: "shopkeeper.create.folder.hint" }] }, "textures/ui/color_plus", 1);
+		form.button(49, { translate: "shopkeeper.create.item" }, { rawtext: [{ translate: "shopkeeper.create.item.hint" }] }, "minecraft:chest", 1, 0, true);
+		form.button(50, { translate: "shopkeeper.delete" }, { rawtext: [{ translate: "shopkeeper.delete.hint" }] }, "textures/ui/trash", 1);
+		form.button(51, { translate: "shopkeeper.properties" }, { rawtext: [{ translate: "shopkeeper.properties.hint" }] }, "textures/ui/book_edit_default", 1);
+	}
+	form.button(52, { translate: "shopkeeper.daily.order.button" }, { rawtext: [{ translate: "shopkeeper.daily.order.title" }] }, "minecraft:chest", 1, 0, true);
+	form.button(46, { translate: "shopkeeper.mailbox.open" }, undefined, "minecraft:ender_chest", 1);
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (!isPlayerValid(player)) return;
+			if (res.canceled) return;
+			const slot = res.selection;
+			if (slot === 52) { openDailyOrderBoard(player, name); return; }
+			if (slot === 46) { openMailboxUi(player, { back: () => folderUi(player, name, link, page, parentPage) }); return; }
+			if (slot === 45 && page > 0) { folderUi(player, name, link, page - 1, parentPage); return; }
+			if (slot === 53 && page < pageWindow.maxPage) { folderUi(player, name, link, page + 1, parentPage); return; }
+			if (slot === 47 && link.length > 0) {
+				const parts = link.split("/");
+				parts.pop();
+				const parentLink = parts.join("/");
+				folderUi(player, name, parentLink, parentPage);
+				return;
+			}
+			if (player.hasTag("admin")) {
+				if (slot === 48) {
+					// Folder Set da bi loai bo: tao thang thu muc thuong.
+					createCategory(player, name, link, "category");
+					return;
+				}
+				if (slot === 49) {
+					createNewTradeItem(player, name, link);
+					return;
+				}
+				if (slot === 50) {
+					deleteNodeUI(player, name, link);
+					return;
+				}
+				if (slot === 51) {
+					editFolderProperties(player, name, link);
+					return;
+				}
+			}
+			const row = Math.floor(slot / 9);
+			const col = slot % 9;
+			if (row < 1 || row > 4 || col < 1 || col > 7) return;
+			const index = pageWindow.start + (row - 1) * 7 + (col - 1);
+			const child = children[index];
+			if (!child) return;
+			if (child.type === "category" || child.type === "folderSet") {
+				// Data cu "folderSet" van mo duoc, nhu mot thu muc binh thuong.
+				const nextLink = link.length > 0 ? link + "/" + child.namespace : child.namespace;
+				folderUi(player, name, nextLink, 0, page);
+				return;
+			}
+			if (child.type === "item") {
+				openCraft(player, name, child, link, () => folderUi(player, name, link, page, parentPage));
+				return;
+			}
+		}), "folderUi");
+	});  // close mc.system.run for the form.show
+}
+
+function folderUi_Chest(player, name, link, requestedPage, parentPage) {
 	link = typeof link === "string" ? link : "";
 	folderTradeBacks.delete(player);
 	log.open("folderUi", { player: player.name, name, link });
@@ -2708,7 +4010,6 @@ function folderUi(player, name, link, requestedPage, parentPage) {
 	let shopTitle = node.display_name ?? name;
 	// Note: for pure "Vật phẩm" roots we redirect before reaching here (see isItemShopRoot guard above).
 	// No need for special [Vật phẩm] prefix in this path.
-	if (isActionFormMode(mc.world)) return openActionFormFolder(player, name, link, requestedPage, parentPage);
 	const form = new ChestFormData("54").title(shopTitle);
 	applyFolderPattern(form);
 	const children = node.children || [];
@@ -2946,7 +4247,93 @@ if (page > 0) form.button(45, { translate: "shopkeeper.page.previous" }, { rawte
 }
 
 const activeAdminReturns = new Set();
-async function removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, storageName) {
+async function removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem, storageName) { return isActionFormMode(mc.world) ? removeSellItemAsAdmin_AF(player, rootName, tradeNode, link, sellItem, storageName) : removeSellItemAsAdmin_Chest(player, rootName, tradeNode, link, sellItem, storageName); }
+
+async function removeSellItemAsAdmin_AF(player, rootName, tradeNode, link, sellItem, storageName) {
+	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
+	const offset = tradeNode.storageOffset || 0;
+	const key = `${storageName}:${offset}`;
+	if (activeAdminReturns.has(key)) return;
+	activeAdminReturns.add(key);
+	const receipts = [];
+	let clearing = -1;
+	try {
+		const current = activeTrade(rootName, tradeNode, link);
+		if (!current) return;
+		if ((current.node.storage ?? rootName) !== storageName || (current.node.storageOffset || 0) !== offset) throw new Error("Shop source changed");
+		const display = Storage.getDisplayData(storageName) || {};
+		// Never return a stale UI snapshot or a reconstructed JSON item.
+		for (let s = 0; s < tradeBlockSize(tradeNode); s++) {
+			const item = Storage.getLive(player, storageName, offset + s);
+			if (!item && (s === 0 || display[offset + s])) throw new Error("Shop source unavailable");
+			if (!item) continue;
+			const saved = Mailbox.reserve(player, item, `admin-return:${storageName}:${offset + s}`);
+			if (!saved.ok) throw new Error(`Cannot reserve admin return: ${saved.error}`);
+			receipts.push({ id: saved.id, slot: offset + s, cleared: false });
+		}
+		for (let i = 0; i < receipts.length; i++) {
+			clearing = i;
+			const entry = receipts[i];
+			const cleared = await new Promise(resolve => Storage.set(player, storageName, entry.slot, undefined, resolve));
+			if (!cleared) throw new Error("Cannot clear shop source; receipt held for inspection");
+			entry.cleared = true;
+			clearing = -1;
+		}
+
+	// Remove this trade item from the shop tree
+	const root = loadTradeRoot(rootName);
+	if (root) {
+		const parent = getNode(root, link);
+		if (parent && parent.children) {
+			const idx = parent.children.findIndex(c => c && c.namespace === tradeNode.namespace);
+			if (idx !== -1) {
+				parent.children.splice(idx, 1);
+				if (!saveTradeRoot(rootName, root)) throw new Error("Cannot save deleted trade");
+			}
+		}
+	}
+
+	} catch (error) {
+		log.err("flow", error, { action: "removeSellItemAsAdmin", storageName, offset });
+		if (isPlayerValid(player)) sendTitle(player, "shopkeeper.mailbox.write_error");
+		return;
+	} finally {
+		for (let i = 0; i < receipts.length; i++) {
+			const entry = receipts[i];
+			try {
+				if (entry.cleared) {
+					if (!Mailbox.activate(player, entry.id)) throw new Error("Return activation failed");
+					const claimed = Mailbox.claim(player, entry.id);
+					if (!claimed.ok && claimed.error === "full") {
+						const dropped = Mailbox.dropAdminReward(player, entry.id);
+						if (!dropped.ok) throw new Error(`Return drop failed: ${dropped.error}`);
+					} else if (!claimed.ok) throw new Error(`Return claim failed: ${claimed.error}`);
+				} else if (i !== clearing && !Mailbox.cancel(player, entry.id)) throw new Error("Return cancellation failed");
+			} catch (error) {
+				log.err("flow", error, { action: "removeSellItemAsAdmin.receipt", id: entry.id });
+				if (isPlayerValid(player)) sendTitle(player, "shopkeeper.mailbox.write_error");
+			}
+		}
+		// An ambiguous clear must not be retried automatically in this session.
+		if (clearing === -1) activeAdminReturns.delete(key);
+	}
+	if (!isPlayerValid(player)) return;
+
+	// Trước đây: sendTitle(..., [sellItem.nameTag || sellItem.typeId]) → khi item
+	// không có nameTag thì in ra typeId THÔ ("item.red_bundle") vì `with` chỉ nhận
+	// string, không nhận {translate: ...}. Dùng sendItemTitle() để client tự
+	// resolve tên item theo ngôn ngữ người chơi.
+	sendItemTitle(player, "shopkeeper.deleted", sellItem);
+
+	// For item-type (Vật phẩm) shops, after deleting the item, do not open folder UI to keep types separated.
+	// ActionForm edition: moi shop con lai deu ve danh sach thu muc cha.
+	const rootAfterDel = loadTradeRoot(rootName);
+	if (!isItemShopRoot(rootAfterDel)) {
+		folderUi(player, rootName, getParentLink(link));
+	}
+}
+
+async function removeSellItemAsAdmin_Chest(player, rootName, tradeNode, link, sellItem, storageName) {
 	if (!isPlayerValid(player) || !player.hasTag("admin")) return;
 	const offset = tradeNode.storageOffset || 0;
 	const key = `${storageName}:${offset}`;
@@ -3039,8 +4426,184 @@ async function removeSellItemAsAdmin(player, rootName, tradeNode, link, sellItem
 	}
 }
 
-function enhancedTradeUi(player, rootName, tradeNode, link) {
-	if (isActionFormMode(mc.world)) return openActionFormTrade(player, rootName, tradeNode, link);
+function enhancedTradeUi(player, rootName, tradeNode, link) { return isActionFormMode(mc.world) ? enhancedTradeUi_AF(player, rootName, tradeNode, link) : enhancedTradeUi_Chest(player, rootName, tradeNode, link); }
+
+function enhancedTradeUi_AF(player, rootName, tradeNode, link) {
+	log.open("enhancedTradeUi", { player: player.name, rootName, link, slots: tradeIngredientCount(tradeNode) });
+	const storageName = tradeNode.storage ?? rootName;
+	const offset = tradeNode.storageOffset || 0;
+	const nSlots = tradeIngredientCount(tradeNode);
+	// Đọc đúng 1 block qua live cache thay vì quét cả 2.550 slot bằng getAll().
+	const allItems = Storage.getBlock(player, storageName, offset, nSlots + 1);
+
+	if (!allItems || !allItems[0]) {
+		if (player.hasTag("admin")) {
+			beginItemPick(player, {
+				target: "sell",
+				onDone: (item) => {
+					Storage.set(player, storageName, offset + 0, item);
+					const r = loadTradeRoot(rootName);
+					if (r) {
+						const holder = getNode(r, link);
+						const ch = holder && holder.children
+							? holder.children.find(c => c && c.namespace === tradeNode.namespace)
+							: null;
+						if (ch) ch.display_name = getItemDisplayName(item);
+						saveTradeRoot(rootName, r);
+					}
+					tradeNode.display_name = getItemDisplayName(item);
+					mc.system.run(() => enhancedTradeUi(player, rootName, tradeNode, link));
+				}
+			});
+		} else sendTitle(player, "shopkeeper.sellitem.missing");
+		return;
+	}
+
+	const sellItem = allItems[0];
+	const trade = activeTrade(rootName, tradeNode, link);
+	if (!trade) return;
+	if (!player.hasTag("admin") && !checkTradeAccess(player, trade)) {
+		// Khong co Back thi an nut Back (tranh nut "che do" khong lam gi).
+		const blockedBack = craftBackOf(player);
+		const blockedActions = navActions({ back: blockedBack ? () => runCraftBack(player) : null });
+		blockedActions.push({
+			label: { translate: "shopkeeper.mailbox.open" }, icon: "minecraft:ender_chest",
+			run: () => openMailboxUi(player, { back: () => enhancedTradeUi(player, rootName, tradeNode, link) })
+		});
+		showActionList(
+			player,
+			{ translate: "shopkeeper.mailbox.open" },
+			{ translate: "shopkeeper.policy.blocked" },
+			blockedActions,
+			"mailbox.blockedTrade"
+		);
+		return;
+	}
+
+	const progress = playerShopProgress(player, rootName);
+	const shopPolicy = effectiveShopPolicy(trade.root);
+	const { level } = shopLevel(progress.purchases, shopPolicy);
+	const tradePath = link ? `${link}/${trade.node.namespace}` : trade.node.namespace;
+	const isDailySpecial = shopPolicy.dailySpecialEnabled && getDailySpecialNamespace(rootName, trade.root) === tradePath;
+	const totalDiscount = effectiveReduction(player, rootName, trade.root, trade.node, tradePath);
+
+	const baseIngredients = [];
+	// getBlock đã dùng getLive (có fallback cache miss) nên không cần fallback getAll nữa.
+	for (let i = 1; i <= nSlots; i++) {
+		baseIngredients.push(allItems[i] ?? null);
+	}
+	const ingredients = discountedIngredients(baseIngredients, totalDiscount);
+	const playerInv = player.getComponent("minecraft:inventory").container;
+	const rate = Number(trade.policy.successRate ?? TRADE_SUCCESS_RATE);
+
+	const inventoryAvailable = {};
+	for (let i = 0; i < (playerInv.size ?? 36); i++) {
+		const it = playerInv.getItem(i);
+		if (!it) continue;
+		const k = itemKeyOf(it);
+		inventoryAvailable[k] = (inventoryAvailable[k] || 0) + (it.amount ?? 0);
+	}
+	const statuses = [];
+	let enough = 0, lacking = 0;
+	for (let idx = 0; idx < nSlots; idx++) {
+		const mat = ingredients[idx];
+		if (!mat) { statuses.push({ idx, empty: true }); continue; }
+		const k = itemKeyOf(mat);
+		const required = ingredientAmount(mat);
+		const available = inventoryAvailable[k] || 0;
+		const missing = Math.max(0, required - available);
+		inventoryAvailable[k] = Math.max(0, available - required);
+		if (missing === 0) enough++; else lacking++;
+		statuses.push({ idx, mat, required, missing, ok: missing === 0 });
+	}
+
+	const bodyRaw = [];
+	bodyRaw.push({ translate: "shopkeeper.level.info", with: [String(shopLevel(trade.root.totalSales, shopPolicy).level), String(level), String(totalDiscount)] });
+	bodyRaw.push({ text: "\n" }, ...stockDisplay(rootName, trade.root, trade.node).rawtext);
+	if (isDailySpecial) bodyRaw.push({ text: "\n" }, { translate: "shopkeeper.daily.special.label" });
+	if (trade.policy.questTarget > 0) {
+		const quest = questStatus(progress, trade.node, trade.policy);
+		bodyRaw.push({ text: "\n" }, { translate: "shopkeeper.quest.info", with: [String(quest.progress), String(quest.target)] });
+	}
+	if (trade.policy.season && trade.policy.season !== "all") {
+		bodyRaw.push({ text: "\n" }, { translate: `shopkeeper.season.${trade.policy.season}` });
+	}
+	bodyRaw.push({ text: "\n────────────────" });
+	bodyRaw.push({ text: "\n" }, { translate: "shopkeeper.ui.ingredient.summary", with: [String(enough + lacking), String(enough), String(lacking)] });
+	// Quy tac 4.5: an slot trong khoi hien thi; chi danh so lien tuc cac slot co
+	// nguyen lieu. Mang baseIngredients/ingredients truyen vao craft giu nguyen
+	// day du (samePurchaseTerms so ca length) — chi loc o tang hien thi nay.
+	let shownIdx = 0;
+	for (const st of statuses) {
+		if (st.empty) continue;
+		shownIdx++;
+		bodyRaw.push({ text: `\n${shownIdx}. ` });
+		bodyRaw.push(...getItemNameRawtext(st.mat), { text: " — " });
+		if (st.ok) bodyRaw.push({ translate: "shopkeeper.ui.ingredient.enough" });
+		else bodyRaw.push({ translate: "shopkeeper.ui.ingredient.missing", with: [String(st.missing)] });
+	}
+
+	// Hien chi tiet sell item ngay tren man hinh Craft (khong can bam nut xem chi tiet).
+	bodyRaw.push({ text: "\n\n────────────────" });
+	bodyRaw.push(...buildItemDetailRaw(_wrapDisplay(sellItem)));
+
+	const back = craftBackOf(player);
+	const backToCraft = () => enhancedTradeUi(player, rootName, tradeNode, link);
+	const actions = navActions({ back: back ? () => runCraftBack(player) : null });
+	actions.push({
+		label: { translate: "shopkeeper.ui.ingredient.list" },
+		icon: "minecraft:book",
+		run: () => ingredientListUi(player, rootName, tradeNode, link, 0)
+	});
+	actions.push({
+		label: { translate: "shopkeeper.craft" }, icon: "minecraft:crafting_table",
+		run: () => craftOnce(player, storageName, sellItem, ingredients, playerInv, rootName, tradeNode, link, rate, JSON.stringify(trade.policy))
+	});
+	actions.push({
+		label: { translate: "shopkeeper.craft.multiple" }, icon: "minecraft:crafting_table",
+		run: () => craftMultiple(player, storageName, sellItem, ingredients, playerInv, rootName, tradeNode, link, rate, JSON.stringify(trade.policy))
+	});
+	actions.push({
+		label: { translate: "shopkeeper.mailbox.open" }, icon: "minecraft:ender_chest",
+		run: () => openMailboxUi(player, { back: backToCraft })
+	});
+	actions.push({
+		label: { translate: "shopkeeper.daily.order.button" }, icon: "minecraft:chest",
+		run: () => openDailyOrderBoard(player, rootName)
+	});
+	if (player.hasTag("admin")) {
+		actions.push({
+			label: { translate: "shopkeeper.ui.sellitem.change" }, icon: "textures/ui/editIcon",
+			run: () => beginItemPick(player, {
+				target: "sell",
+				onDone: (item) => {
+					Storage.set(player, storageName, offset + 0, item);
+					const r = loadTradeRoot(rootName);
+					if (r) {
+						const holder = getNode(r, link);
+						const ch = holder && holder.children
+							? holder.children.find(c => c && c.namespace === tradeNode.namespace)
+							: null;
+						if (ch) ch.display_name = getItemDisplayName(item);
+						saveTradeRoot(rootName, r);
+					}
+					mc.system.run(backToCraft);
+				}
+			})
+		});
+		actions.push({
+			label: { translate: "shopkeeper.settings" }, icon: "textures/ui/settings_glyph_color_2x",
+			run: () => setting(player, tradeNode, rootName, link)
+		});
+		actions.push({
+			label: { translate: "shopkeeper.delete" }, icon: "textures/ui/trash",
+			run: () => deleteTradeFromCraft(player, rootName, tradeNode, link, sellItem, storageName)
+		});
+	}
+	showActionList(player, getItemDisplayName(sellItem), { rawtext: bodyRaw }, actions, "enhancedTradeUi");
+}
+
+function enhancedTradeUi_Chest(player, rootName, tradeNode, link) {
 	const storageName = tradeNode.storage ?? rootName;
 	const offset = tradeNode.storageOffset || 0;
 	log.open("enhancedTradeUi", { player: player.name, rootName, storageName, offset, link });
@@ -3600,7 +5163,89 @@ function enhancedTradeUi(player, rootName, tradeNode, link) {
 		}), "enhancedTradeUi");
 }
 
-function setting(player, tradeNode, rootName, link) {
+function setting(player, tradeNode, rootName, link) { return isActionFormMode(mc.world) ? setting_AF(player, tradeNode, rootName, link) : setting_Chest(player, tradeNode, rootName, link); }
+
+function setting_AF(player, tradeNode, rootName, link) {
+	if (!player.hasTag("admin")) return;
+	const back = () => enhancedTradeUi(player, rootName, tradeNode, link);
+	const root = loadTradeRoot(rootName);
+	const node = (getNode(root, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+	if (!node) return back();
+
+	const assignPolicy = () => policySelectUi(player, policyStore, "offer", node.offerPolicyId || "default", id => {
+		const latestRoot = loadTradeRoot(rootName);
+		if (!latestRoot) return back();
+		const copy = JSON.parse(JSON.stringify(latestRoot));
+		const latest = (getNode(copy, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+		if (!latest || !policyStore.get("offer", id)) return back();
+		latest.offerPolicyId = id;
+		if (!saveTradeRoot(rootName, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+		back();
+	}, back);
+
+	const refillNow = () => {
+		const policy = effectiveOfferPolicy(node);
+		const confirm = new ActionFormData().title({ translate: "shopkeeper.policy.refill.now" })
+			.body({ translate: "shopkeeper.policy.refill.confirm", with: [String(policy?.stockMax || 0)] })
+			.button({ translate: "shopkeeper.policy.apply.now" }).button({ translate: "shopkeeper.ui.back" });
+		return _guardForm(confirm.show(player).then(answer => {
+			if (!player.hasTag("admin")) return;
+			// ActionForm edition: X/cancel = dong im lang, khong quay lai man cha.
+			if (answer.canceled) return;
+			if (answer.selection === 1 || answer.selection !== 0 || !policy) return back();
+			const latest = loadTradeRoot(rootName);
+			if (!latest) return back();
+			const copy = JSON.parse(JSON.stringify(latest));
+			const target = (getNode(copy, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+			if (target) {
+				target.stockRemaining = policy.stockMax;
+				target.restockAt = Date.now() + policy.restockMinutes * 60000;
+				if (!saveTradeRoot(rootName, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+			}
+			back();
+		}).catch(e => log.err("ui", e, { action: "policy.refill", rootName })), "policyRefill");
+	};
+
+	const chooseDailyIngredient = () => {
+		const storageName = node.storage ?? rootName;
+		const offset = node.storageOffset || 0;
+		const block = Storage.getBlock(player, storageName, offset, tradeIngredientCount(node) + 1);
+		const ingredients = [];
+		for (let slot = 1; slot <= tradeIngredientCount(node); slot++) if (block[slot]) ingredients.push({ slot, item: block[slot] });
+		if (!ingredients.length) { sendTitle(player, "shopkeeper.value.invalid"); return back(); }
+		_guardForm(new ModalFormData().title({ translate: "shopkeeper.daily.order.admin.ingredient" })
+			.dropdown({ translate: "shopkeeper.daily.order.admin.ingredient" }, ingredients.map(entry => ({ rawtext: [{ text: `#${entry.slot} ` }, ...getItemNameRawtext(entry.item)] })),
+				{ defaultValueIndex: Math.max(0, ingredients.findIndex(entry => entry.slot === node.dailyOrderIngredientSlot)) })
+			.show(player).then(pick => {
+				if (!player.hasTag("admin")) return;
+				if (pick.canceled) return;   // ActionForm edition: cancel = dong im lang
+				const latestRoot = loadTradeRoot(rootName);
+				const latest = (getNode(latestRoot, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
+				if (latest && ingredients[pick.formValues[0]]) {
+					latest.dailyOrderIngredientSlot = ingredients[pick.formValues[0]].slot;
+					if (!saveTradeRoot(rootName, latestRoot)) sendTitle(player, "shopkeeper.policy.save.failed");
+				}
+				back();
+			}).catch(e => log.err("ui", e, { action: "policy.order.ingredient", rootName })), "policyOrderIngredient");
+	};
+
+	// Back luon o dau; cancel (X) do showActionList xu ly = dong im lang.
+	const actions = navActions({ back });
+	actions.push(
+		{ label: { translate: "shopkeeper.policy.assign" }, run: assignPolicy },
+		{ label: { translate: "shopkeeper.policy.library" }, run: () => policyLibraryUi(player, policyStore, back) },
+		{ label: { translate: "shopkeeper.settings.successrate.label" }, run: () => editAssignedSuccessRateUi(player, policyStore, node.offerPolicyId || "default", back) },
+		{ label: { translate: "shopkeeper.policy.edit.current" }, run: () => editAssignedPolicyUi(player, policyStore, "offer", node.offerPolicyId || "default", back) },
+		{ label: { translate: "shopkeeper.daily.order.admin.ingredient" }, run: chooseDailyIngredient },
+		{ label: { translate: "shopkeeper.policy.refill.now" }, run: refillNow }
+	);
+	showActionList(player,
+		{ translate: "shopkeeper.settings.title" },
+		{ rawtext: [{ translate: "shopkeeper.policy.current" }, { text: ` ${node.offerPolicyId || "default"}` }, { text: "\n" }, { translate: "shopkeeper.policy.shared.warning" }] },
+		actions, "setting");
+}
+
+function setting_Chest(player, tradeNode, rootName, link) {
 	if (!player.hasTag("admin")) return;
 	const back = () => enhancedTradeUi(player, rootName, tradeNode, link);
 	const root = loadTradeRoot(rootName);
@@ -3857,7 +5502,7 @@ function freshPurchaseTerms(player, rootName, tradeNode, link) {
 	if (!trade || !isTradeOpen(trade.root, trade.node, player)) return null;
 	const storageName = trade.node.storage ?? rootName;
 	const offset = trade.node.storageOffset || 0;
-	// Only the ten slots belonging to this offer are needed. Display JSON must
+	// Only this offer's block (10 legacy / 17 new slots) is needed. Display JSON must
 	// never authorize payment/rewards when a live ItemStack is unavailable.
 	const display = Storage.getDisplayData(storageName) || {};
 	let sellItem = null;
@@ -3865,7 +5510,7 @@ function freshPurchaseTerms(player, rootName, tradeNode, link) {
 	if (!sellItem) return null;
 	const path = link ? `${link}/${trade.node.namespace}` : trade.node.namespace;
 	const base = [];
-	for (let slot = 1; slot <= 9; slot++) {
+	for (let slot = 1; slot <= tradeIngredientCount(trade.node); slot++) {
 		let item = null;
 		try { item = Storage.getLive(player, storageName, offset + slot); } catch (_) {}
 		if (!item && display[offset + slot]) return null;
@@ -3973,21 +5618,12 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 	if (trade.stock <= 0) { showOutOfStock(player, trade); return; }
 	const successRate = terms.rate;
 	let maxByIngredients = Infinity;
-	const requirements = [];
-	for (const mat of ingredients) {
-		if (!mat) continue;
-		const existing = requirements.find(entry => itemMatches(entry.item, mat));
-		if (existing) existing.amount += ingredientAmount(mat);
-		else requirements.push({ item: mat, amount: ingredientAmount(mat) });
-	}
+	// InventoryIndex: đếm sẵn số lượng theo fingerprint thay vì quét 36 slot
+	// bằng itemMatches cho từng requirement (O(R x 36) lần compare sâu).
+	const inventoryIndex = buildInventoryIndex(inventory);
+	const requirements = aggregateRequirements(ingredients);
 	for (const mat of requirements) {
-		let total = 0;
-		for (let s = 0; s < inventory.size; s++) {
-			const invItem = inventory.getItem(s);
-			if (itemMatches(invItem, mat.item)) {
-				total += invItem.amount;
-			}
-		}
+		const total = countMatchingInInventory(inventory, mat.item, inventoryIndex);
 		const possible = Math.floor(total / mat.amount);
 		if (possible < maxByIngredients) maxByIngredients = possible;
 	}
@@ -4012,10 +5648,7 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 		.show(player)
 		.then(res => {
 			if (!isPlayerValid(player)) return;
-			if (res.canceled) {
-				enhancedTradeUi(player, rootName, tradeNode, link);
-				return;
-			}
+			if (res.canceled) return;  // ActionForm edition: X = dong im lang
 			const amount = Number(res.formValues[0]);
 			if (!Number.isInteger(amount) || amount <= 0 || amount > maxPossible) {
 				sendTitle(player, "shopkeeper.craft.amount.invalid", [String(maxPossible)]);
@@ -4054,18 +5687,30 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 					if (now.trade.stock <= 0) return finish(null);
 
 					// Snapshot matching material stacks once, then simulate all attempts in memory.
+					// Bucket theo fingerprint trước rồi mới itemMatches kiểm chứng sâu,
+					// thay vì findIndex (O(R) itemMatches) cho từng slot trong túi.
 					const materials = [];
+					const materialByFingerprint = new Map();
 					const ingredientMaterial = now.baseIngredients.map(item => {
 						if (!item) return -1;
-						let index = materials.findIndex(entry => itemMatches(entry.item, item));
-						if (index < 0) { index = materials.length; materials.push({ item, available: 0, consumed: 0 }); }
-						return index;
+						const fp = itemFingerprintOf(item);
+						let bucket = fp !== null ? materialByFingerprint.get(fp) : undefined;
+						let index = bucket ? bucket.findIndex(entry => itemMatches(entry.item, item)) : -1;
+						if (index < 0) {
+							index = bucket ? bucket.length : 0;
+							const entry = { item, available: 0, consumed: 0 };
+							if (fp !== null) {
+								if (!bucket) { bucket = []; materialByFingerprint.set(fp, bucket); }
+								bucket.push(entry);
+							}
+							materials.push(entry);
+							return materials.length - 1;
+						}
+						return materials.indexOf(bucket[index]);
 					});
-					for (let slot = 0; slot < inventory.size; slot++) {
-						const stack = inventory.getItem(slot);
-						if (!stack) continue;
-						const index = materials.findIndex(entry => itemMatches(entry.item, stack));
-						if (index >= 0) materials[index].available += stack.amount;
+					const stepIndex = buildInventoryIndex(inventory);
+					for (const matEntry of materials) {
+						matEntry.available = countMatchingInInventory(inventory, matEntry.item, stepIndex);
 					}
 
 					const progress = playerShopProgress(player, rootName);
@@ -4076,19 +5721,26 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 					const reputationThresholds = new Set((shopPolicy?.reputation || [])
 						.map(row => Number(row.purchases)).filter(value => Number.isInteger(value) && value > purchases));
 					let rolls = 0, wins = 0;
-					while (rolls < amount && wins < now.trade.stock) {
+					// neededPerAttempt đổi khi reduction đổi (mốc reputation), không đổi
+					// trong lúc không có mốc mới -> tính lại chỉ khi mốc mới kích hoạt.
+					let neededPerAttempt = (() => {
 						const needed = new Array(materials.length).fill(0);
 						for (let i = 0; i < purchaseIngredients.length; i++) {
 							const index = ingredientMaterial[i];
 							if (index >= 0) needed[index] += ingredientAmount(purchaseIngredients[i]);
 						}
+						return needed;
+					})();
+					while (rolls < amount && wins < now.trade.stock) {
+						const needed = neededPerAttempt;
 						if (materials.some((entry, i) => entry.available < needed[i])) break;
 						for (let i = 0; i < materials.length; i++) {
 							materials[i].available -= needed[i];
 							materials[i].consumed += needed[i];
 						}
 						rolls++;
-						if (Math.random() * 100 < successRate) {
+						// Short-circuit biên: rate 0%/100% kết quả xác định, khỏi gọi Math.random.
+						if (successRate > 0 && (successRate >= 100 || Math.random() * 100 < successRate)) {
 							wins++;
 							purchases++;
 							if (reputationThresholds.has(purchases)) {
@@ -4096,6 +5748,14 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 								if (nextReduction !== reduction) {
 									reduction = nextReduction;
 									purchaseIngredients = discountedIngredients(now.baseIngredients, reduction);
+									neededPerAttempt = (() => {
+										const next = new Array(materials.length).fill(0);
+										for (let i = 0; i < purchaseIngredients.length; i++) {
+											const index = ingredientMaterial[i];
+											if (index >= 0) next[index] += ingredientAmount(purchaseIngredients[i]);
+										}
+										return next;
+									})();
 								}
 							}
 						}
@@ -4165,55 +5825,55 @@ function getMaxCraftableByInventory(item, inventory) {
 	if (maxStack <= 1) {
 		return Math.floor(emptySlots / amountPerCraft);
 	}
-	let maxCraft = 0;
-	while (true) {
-		const totalItems = (maxCraft + 1) * amountPerCraft;
-		let remaining = totalItems;
-		const usedPartial = Math.min(partialRoom, remaining);
-		remaining -= usedPartial;
-		const neededSlots = Math.ceil(remaining / maxStack) || 0;
-		if (neededSlots <= emptySlots) maxCraft++;
-		else break;
-		if (maxCraft > 100000) break; // safety
-	}
-	return maxCraft;
+	// Closed form thay vòng `while` cũ (vòng tăng từ 0 tới khi túi đầy chỉ để
+	// kiểm tra (maxCraft+1)*amountPerCraft có vừa emptySlots slot không).
+	// n lần craft cần n*amountPerCraft vật phẩm; partialRoom lấp được trước,
+	// phần còn lại cần ceil(remaining/maxStack) slot trống:
+	//   max(0, n*amountPerCraft - partialRoom) <= emptySlots*maxStack
+	// => n <= (partialRoom + emptySlots*maxStack) / amountPerCraft
+	return Math.floor((partialRoom + emptySlots * maxStack) / amountPerCraft);
 }
 
 function hasEnoughIngredients(inventory, ingredients) {
-	const required = [];
-	for (let mat of ingredients) {
+	// Fingerprint index: mỗi loại nguyên liệu chỉ xét bucket cùng fingerprint
+	// (rất ít stack) rồi mới itemMatches kiểm chứng sâu — thay cho việc quét
+	// 36 slot × gọi itemMatches cho từng nguyên liệu.
+	const index = buildInventoryIndex(inventory);
+	// Đếm trực tiếp theo fingerprint của mẫu thay vì aggregateRequirements:
+	// cùng typeId/đặc tính rẻ phải qua itemMatches lọc sâu trong bucket.
+	const totals = new Map();
+	for (const mat of ingredients || []) {
 		if (!mat) continue;
-		let found = false;
-		for (let r of required) {
-			if (itemMatches(r.item, mat)) {
-				r.amount += ingredientAmount(mat);
-				found = true;
-				break;
-			}
-		}
-		if (!found) {
-			required.push({ item: mat, amount: ingredientAmount(mat) });
-		}
+		const amount = ingredientAmount(mat);
+		if (!Number.isInteger(amount) || amount <= 0) return false;
+		const fp = itemFingerprintOf(mat);
+		const entry = totals.get(fp) || { item: mat, amount: 0 };
+		entry.amount += amount;
+		totals.set(fp, entry);
 	}
-	for (let req of required) {
-		let total = 0;
-		for (let i = 0; i < inventory.size; i++) {
-			const invItem = inventory.getItem(i);
-			if (itemMatches(invItem, req.item)) {
-				total += invItem.amount;
-			}
-		}
-		if (total < req.amount) return false;
+	for (const req of totals.values()) {
+		if (countMatchingInInventory(inventory, req.item, index) < req.amount) return false;
 	}
 	return true;
 }
 
 function removeIngredients(inventory, ingredients) {
-	const required = [];
 	const plan = [];
 	let remaining;
 	try {
-		for (const material of ingredients) {
+		// Gom requirement + dựng bucket nội bộ trong cùng 1 lượt:
+		// - material không hợp lệ (amount xấu) → fail-closed như bản gốc.
+		// - requirement gộp theo itemMatches (không chỉ fingerprint) để giữ
+		//   ngữ nghĩa "cùng loại thật sự mới gộp" như bản gốc.
+		// Hàm này PHẢI tự chứa (chỉ dùng ingredientAmount/itemMatches/log):
+		// tests trích xuất riêng function removeIngredients để kiểm chứng
+		// transaction (craft-inventory-transaction.test.cjs) — gọi helper
+		// bên ngoài (buildInventoryIndex/itemFingerprint...) sẽ ReferenceError
+		// khi trích xuất. Vì vậy index được dựng TẠI ĐÂY, chỉ theo typeId:
+		// cùng typeId mới xét tiếp bằng itemMatches (ngữ nghĩa cuối không đổi,
+		// chỉ bớt số lần itemMatches khi túi có nhiều loại khác nhau).
+		const required = [];
+		for (const material of ingredients || []) {
 			if (!material) continue;
 			const amount = ingredientAmount(material);
 			if (!Number.isInteger(amount) || amount <= 0) return { ok: false, rollbackComplete: true };
@@ -4222,17 +5882,49 @@ function removeIngredients(inventory, ingredients) {
 			else required.push({ item: material, amount });
 		}
 		remaining = required.map(entry => entry.amount);
+		// Bucket theo typeId dùng chung cho mọi requirement (dựng 1 lần).
+		// Slot không có typeId (hỏng) luôn thuộc mọi bucket để itemMatches
+		// tự quyết định — đúng ngữ nghĩa "đụng tới rồi lọc" của bản gốc.
+		const buckets = new Map();
 		for (let slot = 0; slot < inventory.size; slot++) {
-			const current = inventory.getItem(slot);
-			if (!current) continue;
-			const requirement = required.findIndex((entry, index) => remaining[index] > 0 && itemMatches(current, entry.item));
-			if (requirement < 0) continue;
-			const before = current.clone();
-			const amount = Math.min(current.amount, remaining[requirement]);
-			const after = current.amount > amount ? current.clone() : undefined;
-			if (after) after.amount -= amount;
-			plan.push({ slot, before, after });
-			remaining[requirement] -= amount;
+			const stack = inventory.getItem(slot);
+			if (!stack) continue;
+			let typeId = null;
+			try { typeId = stack.typeId ?? null; } catch (_) { typeId = null; }
+			let bucket = typeId !== null ? buckets.get(typeId) : undefined;
+			if (!bucket) { bucket = []; if (typeId !== null) buckets.set(typeId, bucket); }
+			bucket.push({ slot, stack });
+			if (typeId === null) for (const others of buckets.values()) others.push({ slot, stack });
+		}
+		const bucketFor = (template) => {
+			let typeId = null;
+			try { typeId = template?.typeId ?? null; } catch (_) { typeId = null; }
+			if (typeId === null) {
+				// Mẫu hỏng/typeId rỗng: quét toàn túi như bản gốc.
+				const all = [];
+				for (let slot = 0; slot < inventory.size; slot++) {
+					const stack = inventory.getItem(slot);
+					if (stack) all.push({ slot, stack });
+				}
+				return all;
+			}
+			return buckets.get(typeId) || [];
+		};
+		// Chỉ slot thuộc bucket cùng typeId mới xét tới (itemMatches quyết định
+		// cuối cùng), giữ đúng slot/item gốc để clone/rollback không lệch.
+		for (let r = 0; r < required.length; r++) {
+			const req = required[r];
+			const candidates = bucketFor(req.item);
+			for (const { slot, stack } of candidates) {
+				if (remaining[r] <= 0) break;
+				if (!itemMatches(stack, req.item)) continue;
+				const before = stack.clone();
+				const take = Math.min(stack.amount, remaining[r]);
+				const after = stack.amount > take ? stack.clone() : undefined;
+				if (after) after.amount -= take;
+				plan.push({ slot, before, after });
+				remaining[r] -= take;
+			}
 		}
 	} catch (error) {
 		log.err("flow", error, { action: "removeIngredients.plan" });
@@ -4271,7 +5963,6 @@ function removeIngredient(player, storageName, sellItem, inventory, rootName, tr
 		sendTitle(player, "shopkeeper.ingredient.none");
 		return;
 	}
-	if (isActionFormMode(mc.world)) return openActionFormIngredientSelect(player, storageName, sellItem, inventory, rootName, tradeNode, link);
 	const form = new ChestFormData("54").title({ translate: "shopkeeper.ingredient.select.title" });
 	for (let i = 0; i < 54; i++) form.button(i, "", [], "textures/blocks/glass_black", 1);
 	for (let i = 0; i < available.length; i++) {
@@ -4382,7 +6073,7 @@ mc.system.beforeEvents?.startup?.subscribe(init => {
 });
 
 async function migrateEntitiesCommand(player) {
-	player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.start" }] });
+	player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { translate: "shopkeeper.migration.start" }] });
 	let totalMerged = 0;
 	let totalFailed = 0;
 	const shops = getAllShops();
@@ -4434,11 +6125,10 @@ async function migrateEntitiesCommand(player) {
 			if (!node || typeof node !== "object") return;
 			if (node.type === "item" && typeof node.storage === "string" && node.storage.startsWith("trade_")) {
 				const oldStorage = node.storage;
-				const blockSize = 10;
-				const items = storageReadForUi(player, oldStorage);
+				const blockSize = tradeBlockSize(node);
+				const items = Storage.getAll(player, oldStorage);
 				const preview = Storage.getDisplayData(oldStorage) || {};
 				if (!Array.isArray(items)) {
-					// UNAVAILABLE/CONFLICT: không di chuyển dữ liệu đang không đọc được.
 					invalidSource = true;
 					return;
 				}
@@ -4453,7 +6143,7 @@ async function migrateEntitiesCommand(player) {
 				}
 				if (invalidSource) return;
 
-				const offset = getFreeOffset(root, rootName);
+				const offset = getFreeOffset(root, blockSize, rootName);
 				if (!Number.isInteger(offset) || offset < 0 || offset + blockSize - 1 > STORAGE_MAX_SLOT) {
 					invalidSource = true;
 					return;
@@ -4521,7 +6211,7 @@ async function migrateEntitiesCommand(player) {
 		let rootSaved = saveTradeRoot(rootName, root);
 		if (!rootSaved) {
 			try {
-				rootSaved = tradeStore.verifyRaw(rootName, JSON.stringify(root));
+				rootSaved = mc.world.getDynamicProperty("trade:" + rootName) === JSON.stringify(root);
 			} catch (_) {
 				rootSaved = false;
 			}
@@ -4559,8 +6249,8 @@ async function migrateEntitiesCommand(player) {
 		}
 	}
 
-	player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.complete", with: [String(totalMerged)] }] });
-	if (totalFailed) player.sendMessage({ rawtext: [{ translate: "shopkeeper.migration.partial", with: [String(totalFailed)] }] });
+	player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { translate: "shopkeeper.migration.complete", with: [String(totalMerged)] }] });
+	if (totalFailed) player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { translate: "shopkeeper.migration.partial", with: [String(totalFailed)] }] });
 }
 
 /**
@@ -4621,8 +6311,8 @@ function deleteShop(player, shopName, returnTo = () => shopManagerUi(player)) {
 	}
 	(root.children || []).forEach(collectStorages);
 
-	// Xóa data JSON trước (kể cả các part segmented nếu shop lớn).
-	tradeStore.remove(shopName);
+	// Xóa data JSON trước
+	mc.world.setDynamicProperty("trade:" + shopName, undefined);
 	// Quan trọng: xoá cả RAM cache, nếu không shop đã xoá sẽ "tái xuất"
 	// trong getAllShops() vì _tradeRam vẫn giữ cây cũ.
 	// discardPending=true vì storage của shop này sắp bị Storage.deleteFor() xoá sạch.
@@ -4656,6 +6346,7 @@ function deleteShop(player, shopName, returnTo = () => shopManagerUi(player)) {
 
 	player.sendMessage({
 		rawtext: [
+			{ translate: "shopkeeper.prefix" },
 			{ translate: "shopkeeper.shop.deleted.confirm", with: [shopName] }
 		]
 	});
@@ -4664,7 +6355,97 @@ function deleteShop(player, shopName, returnTo = () => shopManagerUi(player)) {
 	mc.system.run(returnTo);
 }
 
-function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) {
+function showShopActions(player, shop, returnTo = () => shopManagerUi(player)) { return isActionFormMode(mc.world) ? showShopActions_AF(player, shop, returnTo) : showShopActions_Chest(player, shop, returnTo); }
+
+function showShopActions_AF(player, shop, returnTo = () => shopManagerUi(player)) {
+	log.open("showShopActions", { player: player.name, shop: shop && shop.name, type: shop && shop.shopType });
+	const isAdmin = !!player.hasTag && player.hasTag("admin");
+	const form = new ActionFormData()
+		.title({ text: `§l${shop.displayName}` })
+		.body({ translate: "shopkeeper.manager.shop.details", with: [shop.name, shop.shopType, String(shop.childCount)] });
+
+	form.button({ translate: "shopkeeper.manager.open" });
+	form.button({ translate: "shopkeeper.manager.storage" });
+	if (isAdmin) {
+		form.button({ translate: "shopkeeper.manager.delete" });
+		form.button({ translate: "shopkeeper.policy.assign.shop" });
+		form.button({ translate: "shopkeeper.policy.assign.bulk" });
+	}
+	form.button({ translate: "shopkeeper.manager.back" });
+
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (res.canceled || res.selection === undefined) return;  // X = dong im lang
+			const choice = res.selection;
+			if (choice === 0) {
+				// Open shop UI (respect item vs folder)
+				mc.system.run(() => {
+					const root = loadTradeRoot(shop.name);
+					if (isItemShopRoot(root)) {
+						const ch = (root.children || [])[0];
+						if (ch) openCraft(player, shop.name, ch, "", returnTo);
+						else folderUi(player, shop.name, "");
+					} else {
+						folderUi(player, shop.name, "");
+					}
+				});
+			} else if (choice === 1) {
+				openStoragePage(player, shop.name, 0, "", returnTo);
+			} else if (choice === 2 && isAdmin) {
+				// Hard delete confirm
+				const confirm = new ActionFormData()
+					.title({ translate: "shopkeeper.manager.delete.confirm.title" })
+					.body({ translate: "shopkeeper.manager.delete.confirm.body", with: [shop.displayName, shop.name] });
+				confirm.button({ translate: "shopkeeper.manager.delete.confirm.yes" });
+				confirm.button({ translate: "shopkeeper.cancel" });
+				mc.system.run(() => {
+					_guardForm(confirm.show(player).then(cres => {
+						if (cres.selection === 0) {
+							deleteShop(player, shop.name, returnTo);
+						} else {
+							mc.system.run(returnTo);
+						}
+					}), "deleteShopConfirm");
+				});
+			} else if (choice === 3 && isAdmin) {
+				const root = loadTradeRoot(shop.name);
+				policySelectUi(player, policyStore, "shop", root?.shopPolicyId || "default", id => {
+					const current = loadTradeRoot(shop.name);
+					if (!current) return;
+					const copy = JSON.parse(JSON.stringify(current));
+					copy.shopPolicyId = id;
+					if (!saveTradeRoot(shop.name, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+					showShopActions(player, shop, returnTo);
+				}, () => showShopActions(player, shop, returnTo));
+			} else if (choice === 4 && isAdmin) {
+				const root = loadTradeRoot(shop.name);
+				let count = 0;
+				function visit(node) { for (const child of node.children || []) { if (child.type === "item") count++; else visit(child); } }
+				if (root) visit(root);
+				policySelectUi(player, policyStore, "offer", "default", id => {
+					const confirm = new ActionFormData().title({ translate: "shopkeeper.policy.assign.bulk" })
+						.body({ translate: "shopkeeper.policy.assign.bulk.confirm", with: [String(count), id] })
+						.button({ translate: "shopkeeper.policy.apply.now" }).button({ translate: "shopkeeper.back" });
+					_guardForm(confirm.show(player).then(answer => {
+						if (!player.hasTag("admin")) return;
+						if (answer.selection !== 0) return showShopActions(player, shop, returnTo);
+						const latest = loadTradeRoot(shop.name);
+						if (!latest) return;
+						const copy = JSON.parse(JSON.stringify(latest));
+						function assign(node) { for (const child of node.children || []) { if (child.type === "item") child.offerPolicyId = id; else assign(child); } }
+						assign(copy);
+						if (!saveTradeRoot(shop.name, copy)) sendTitle(player, "shopkeeper.policy.save.failed");
+						showShopActions(player, shop, returnTo);
+					}), "bulkPolicyConfirm");
+				}, () => showShopActions(player, shop, returnTo));
+			} else {
+				mc.system.run(returnTo);
+			}
+		}), "shopActions");
+	});
+}
+
+function showShopActions_Chest(player, shop, returnTo = () => shopManagerUi(player)) {
 	log.open("showShopActions", { player: player.name, shop: shop && shop.name, type: shop && shop.shopType });
 	const isAdmin = !!player.hasTag && player.hasTag("admin");
 	const form = new ActionFormData()
@@ -4797,8 +6578,95 @@ function storageDiagnosticsUi(player, onBack = () => shopManagerUi(player)) {
 	}), "storageDiagnosticsUi");
 }
 
-function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(player)) {
-	if (isActionFormMode(mc.world)) return openActionFormShopManager(player, page, query, onBack);
+function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(player)) { return isActionFormMode(mc.world) ? shopManagerUi_AF(player, page, query, onBack) : shopManagerUi_Chest(player, page, query, onBack); }
+
+function shopManagerUi_AF(player, page = 0, query = "", onBack = () => toolMenuUi(player)) {
+	const shops = getAllShops().filter(shop => `${shop.name} ${shop.displayName}`.toLowerCase().includes(query.toLowerCase()));
+	page = Math.max(0, Math.min(page, Math.max(0, Math.ceil(shops.length / 28) - 1)));
+	log.open("shopManagerUi", { player: player.name, shops: shops.length });
+	const form = new ChestFormData("54")
+		.title({ translate: "shopkeeper.manager.title" });
+
+	applyFolderPattern(form);
+
+	if (shops.length === 0) {
+		form.button(22, { translate: "shopkeeper.manager.empty" }, { translate: "shopkeeper.manager.empty.hint" }, "minecraft:barrier", 1);
+	} else {
+		for (let i = 0; i < 28 && page * 28 + i < shops.length; i++) {
+			const shop = shops[page * 28 + i];
+			const row = Math.floor(i / 7) + 1;
+			const col = (i % 7) + 1;
+			const slot = row * 9 + col;
+
+			const typeKey = shop.shopType === "item" ? "shopkeeper.manager.type.item" : shop.shopType === "folderSet" ? "shopkeeper.manager.type.folderset" : "shopkeeper.manager.type.folder";
+			const lore = {
+				rawtext: [
+					{ translate: "shopkeeper.manager.entry.details", with: [shop.name, shop.shopType, String(shop.childCount)] },
+					{ text: "\n" },
+					{ translate: player.hasTag("admin") ? "shopkeeper.manager.entry.admin.hint" : "shopkeeper.manager.entry.open.hint" }
+				]
+			};
+			const texture = shop.shopType === "item" ? "minecraft:emerald" : shop.shopType === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest";
+			form.button(slot, { rawtext: [{ translate: typeKey }, { text: ` ${shop.displayName}` }] }, lore, texture, 1, 0, false);
+		}
+	}
+
+	form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
+	form.button(48, { translate: "shopkeeper.policy.search" }, { text: query || " " }, "minecraft:compass", 1);
+	if (page > 0) form.button(50, { translate: "shopkeeper.policy.prev" }, { text: String(page) }, "minecraft:arrow", 1);
+	if ((page + 1) * 28 < shops.length) form.button(52, { translate: "shopkeeper.policy.next" }, { text: String(page + 2) }, "minecraft:arrow", 1);
+	if (player.hasTag("admin")) {
+		form.button(46, { translate: "shopkeeper.mailbox.admin_title" }, undefined, "minecraft:ender_chest", 1);
+		form.button(49, { translate: "shopkeeper.policy.library" }, { rawtext: [{ translate: "shopkeeper.policy.library.hint" }] }, "minecraft:book", 1);
+		form.button(51, { translate: "shopkeeper.manager.storage.cleanup" }, { translate: "shopkeeper.manager.storage.cleanup.hint" }, "minecraft:hopper", 1);
+	}
+
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (!isPlayerValid(player)) return;
+			if (res.canceled) return;
+			const sel = res.selection;
+			if (sel === 47) {
+				return onBack();
+			}
+			if (sel === 48) {
+				const returnToPreviousList = () => shopManagerUi(player, page, query, onBack);
+				_guardForm(new ModalFormData().title({ translate: "shopkeeper.policy.search" })
+					.textField({ translate: "shopkeeper.policy.search" }, "", { defaultValue: query })
+					.show(player).then(answer => {
+						// Cancel = dong im lang (khong mo lai danh sach).
+						if (answer.canceled) return;
+						shopManagerUi(player, 0, String(answer.formValues[0] || ""), returnToPreviousList);
+					}), "shopManagerSearch");
+				return;
+			}
+			if (sel === 49 && player.hasTag("admin")) return policyLibraryUi(player, policyStore, () => shopManagerUi(player, page, query, onBack));
+			if (sel === 46 && player.hasTag("admin")) return openMailboxAdminUi(player, { back: () => shopManagerUi(player, page, query, onBack) });
+			if (sel === 50 && page > 0) return shopManagerUi(player, page - 1, query, onBack);
+			if (sel === 52 && (page + 1) * 28 < shops.length) return shopManagerUi(player, page + 1, query, onBack);
+			if (sel === 51 && player.hasTag("admin")) {
+				const validShopKeys = Array.from(getAllActiveStorageNames());
+				const removed = Storage.cleanupAndMerge(validShopKeys);
+				player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { translate: "shopkeeper.storage.cleaned", with: [String(removed)] }] });
+				return;
+			}
+			// Reverse slot -> shop index
+			let clickedIndex = -1;
+			const r = Math.floor(sel / 9);
+			const c = sel % 9;
+			if (r >= 1 && r <= 4 && c >= 1 && c <= 7) {
+				const idx = (r - 1) * 7 + (c - 1);
+				if (idx >= 0 && page * 28 + idx < shops.length) clickedIndex = page * 28 + idx;
+			}
+			if (clickedIndex === -1) return;
+
+			const shop = shops[clickedIndex];
+			showShopActions(player, shop, () => shopManagerUi(player, page, query, onBack));
+		}), "shopManagerUi");
+	});
+}
+
+function shopManagerUi_Chest(player, page = 0, query = "", onBack = () => toolMenuUi(player)) {
 	const shops = getAllShops().filter(shop => `${shop.name} ${shop.displayName}`.toLowerCase().includes(query.toLowerCase()));
 	page = Math.max(0, Math.min(page, Math.max(0, Math.ceil(shops.length / 28) - 1)));
 	log.open("shopManagerUi", { player: player.name, shops: shops.length });
@@ -4886,7 +6754,134 @@ function shopManagerUi(player, page = 0, query = "", onBack = () => toolMenuUi(p
 	});
 }
 
-function openStoragePage(player, storageName, page, searchKey, onBack = () => shopManagerUi(player)) {
+function openStoragePage(player, storageName, page, searchKey, onBack = () => shopManagerUi(player)) { return isActionFormMode(mc.world) ? openStoragePage_AF(player, storageName, page, searchKey, onBack) : openStoragePage_Chest(player, storageName, page, searchKey, onBack); }
+
+function openStoragePage_AF(player, storageName, page, searchKey, onBack = () => shopManagerUi(player)) {
+	log.open("openStoragePage", { player: player.name, storageName, page, searchKey });
+	const all = Storage.getAll(player, storageName);
+	const contentSlots = [];
+	for (let row = 1; row <= 4; row++) {
+		for (let col = 1; col <= 7; col++) {
+			contentSlots.push(row * 9 + col);
+		}
+	}
+	const pageSize = contentSlots.length;
+	let filtered = [];
+	for (let i = 0; i < all.length; i++) {
+		const item = all[i];
+		if (!item) continue;
+		if (!searchKey || searchKey === "") {
+			filtered.push({ item, slot: i });
+			continue;
+		}
+		const name = (item.nameTag ?? "").toLowerCase();
+		const type = (item.typeId ?? "").toLowerCase();
+		const keyLower = searchKey.toLowerCase();
+		// Tìm cả localizationKey: người dùng gõ tên đã bản địa hoá (vd "Red Bundle")
+		// thì key thô ("item.red_bundle") không khớp — phải dò thêm key.
+		let lk = "";
+		try { lk = (plainLocalizationKey(item) ?? "").toLowerCase(); } catch (_) {}
+		if (name.includes(keyLower) || type.includes(keyLower) || (lk !== "" && lk.includes(keyLower))) {
+			filtered.push({ item, slot: i });
+		}
+	}
+	const maxPage = Math.max(0, Math.floor((filtered.length - 1) / pageSize));
+	if (page < 0) page = 0;
+	if (page > maxPage) page = maxPage;
+	const form = new ChestFormData("54")
+		.title({ translate: "shopkeeper.storage.title", with: [String(page + 1)] });
+	form.pattern(
+		[
+			"xxxxxxxxx",
+			"x_______x",
+			"x_______x",
+			"x_______x",
+			"x_______x",
+			"xxxt.sxxx"
+		],
+		{
+			"x": { texture: "textures/blocks/glass_black", itemName: "", stackAmount: 1 },
+			"t": { texture: "minecraft:arrow", itemName: { translate: "shopkeeper.page.previous" }, stackAmount: 1 },
+			"s": { texture: "minecraft:arrow", itemName: { translate: "shopkeeper.page.next" }, stackAmount: 1, enchanted: true },
+			".": { texture: "minecraft:compass", itemName: { translate: "shopkeeper.search" }, itemDesc: searchKey ? { rawtext: [{ translate: "shopkeeper.search.key", with: [searchKey] }] } : { rawtext: [{ translate: "shopkeeper.search.hint" }] }, stackAmount: 1 }
+		}
+	);
+	form.button(47, { translate: "shopkeeper.back" }, { rawtext: [{ translate: "shopkeeper.back.hint" }] }, "textures/ui/arrow_left", 1);
+	for (let i = 0; i < pageSize; i++) {
+		const data = filtered[page * pageSize + i];
+		if (!data) continue;
+		const slotIndex = contentSlots[i];
+		const item = data.item;
+		const enchantInfo = getEnchantmentInfo(item);
+		let lore = getDisplayLore(item, storageName, data.slot);
+		form.button(
+			slotIndex,
+			getItemDisplayName(item),
+			lore,
+			item.typeId,
+			item.amount ?? 1,
+			getDisplayDurability(item),
+			enchantInfo.hasEnchants
+		);
+	}
+	mc.system.run(() => {
+		_guardForm(form.show(player).then(res => {
+			if (res.canceled) return;
+			if (res.selection === undefined) return;
+			const selected = res.selection;
+			if (selected === 47) return onBack();
+			if (selected === 48) {
+				openStoragePage(player, storageName, page - 1, searchKey, onBack);
+				return;
+			}
+			if (selected === 50) {
+				openStoragePage(player, storageName, page + 1, searchKey, onBack);
+				return;
+			}
+			if (selected === 49) {
+				const modal = new ModalFormData()
+					.title({ translate: "shopkeeper.search.title" })
+					.textField({ translate: "shopkeeper.search.input.label" }, "", { defaultValue: searchKey ?? "" });
+				mc.system.run(() => {
+					_guardForm(modal.show(player).then(r => {
+						// Cancel = dong im lang (khong mo lai trang cu).
+						if (r.canceled) return;
+						const newKey = r.formValues[0] ?? "";
+						openStoragePage(player, storageName, 0, newKey, () => openStoragePage(player, storageName, page, searchKey, onBack));
+					}), "storageSearch");
+				});
+				return;
+			}
+			const contentIndex = contentSlots.indexOf(selected);
+			if (contentIndex === -1) return;
+			const data = filtered[page * pageSize + contentIndex];
+			if (!data) return;
+			const item = Storage.get(player, storageName, data.slot);
+			if (!item) return;
+			const inv = player.getComponent("minecraft:inventory").container;
+			const leftover = inv.addItem(item.clone());
+			if (leftover) {
+				sendTitle(player, "shopkeeper.inventory.full");
+				return;
+			}
+			Storage.set(player, storageName, data.slot, undefined);
+			// For item-type (Vật phẩm) shops, after taking item to inventory, reopen the craft UI instead of storage list
+	// to keep separation from thư mục (folder) type.
+			const rootCheck = loadTradeRoot(storageName);
+			const isItemShopStorage = rootCheck && rootCheck.shop_type === "item";
+			if (isItemShopStorage) {
+				const ch = (rootCheck.children || []).find(c => c.storage === storageName || c.namespace === storageName);
+				if (ch) {
+					openCraft(player, storageName, ch, "", () => openStoragePage(player, storageName, page, searchKey, onBack));
+					return;
+				}
+			}
+			openStoragePage(player, storageName, page, searchKey, onBack);
+		}), "openStoragePage");
+	});  // close the system.run for restricted execution (form.show)
+}
+
+function openStoragePage_Chest(player, storageName, page, searchKey, onBack = () => shopManagerUi(player)) {
 	log.open("openStoragePage", { player: player.name, storageName, page, searchKey });
 	// Kho chứa item gốc của mọi giao dịch → CHỈ admin được xem/rút. Kiểm tra
 	// cả ở entry lẫn trong callback (quyền có thể bị thu hồi lúc form đang mở).
@@ -4922,7 +6917,6 @@ function openStoragePage(player, storageName, page, searchKey, onBack = () => sh
 	const maxPage = Math.max(0, Math.floor((filtered.length - 1) / pageSize));
 	if (page < 0) page = 0;
 	if (page > maxPage) page = maxPage;
-	if (isActionFormMode(mc.world)) return openActionFormStoragePage(player, storageName, page, searchKey, onBack);
 	const form = new ChestFormData("54")
 		.title({ translate: "shopkeeper.storage.title", with: [String(page + 1)] });
 	form.pattern(
@@ -5032,7 +7026,6 @@ function openStoragePage(player, storageName, page, searchKey, onBack = () => sh
 }
 
 function selectItemFromInventory(player, previewItem, callback) {
-	if (isActionFormMode(mc.world)) return openActionFormInventorySelect(player, previewItem, callback);
 	const form = new ChestFormData("54").title({ translate: "shopkeeper.inventory.select.title" });
 	const preview = previewItem ? getDisplayLore(previewItem, undefined, undefined).rawtext : [];
 	form.pattern(
@@ -5092,7 +7085,41 @@ function selectItemFromInventory(player, previewItem, callback) {
 	});
 }
 
-function editFolderProperties(player, rootName, link) {
+function editFolderProperties(player, rootName, link) { return isActionFormMode(mc.world) ? editFolderProperties_AF(player, rootName, link) : editFolderProperties_Chest(player, rootName, link); }
+
+function editFolderProperties_AF(player, rootName, link) {
+	const root = loadTradeRoot(rootName);
+	if (!root) return;
+	const node = getNode(root, link);
+	if (!node) return;
+	const nameVal = node.display_name ?? "";
+	const subVal = node.sub_name ?? "";
+	const texVal = node.texture ?? "minecraft:chest";
+	const glintVal = node.glint ?? false;
+	_guardForm(new ModalFormData()
+		.title({ translate: "shopkeeper.folder.properties.title" })
+		.textField({ translate: "shopkeeper.folder.properties.name.label" }, "", { defaultValue: nameVal })
+		.textField({ translate: "shopkeeper.folder.properties.subname.label" }, "", { defaultValue: subVal })
+		.textField({ translate: "shopkeeper.folder.properties.texture.label" }, "", { defaultValue: texVal })
+		.toggle({ translate: "shopkeeper.folder.properties.glint.label" }, { defaultValue: glintVal })
+		.show(player)
+		.then(res => {
+			if (res.canceled) return;
+			const newName = res.formValues?.[0] ?? "";
+			const newSub = res.formValues?.[1] ?? "";
+			const newTex = res.formValues?.[2] ?? "minecraft:chest";
+			const newGl = !!res.formValues?.[3];
+			node.display_name = newName.trim();
+			node.sub_name = newSub.trim();
+			node.texture = newTex.trim();
+			node.glint = newGl;
+			saveTradeRoot(rootName, root);
+			sendTitle(player, "shopkeeper.folder.properties.updated");
+			folderUi(player, rootName, link);
+		}), "editFolderProperties");
+}
+
+function editFolderProperties_Chest(player, rootName, link) {
 	const root = loadTradeRoot(rootName);
 	if (!root) return;
 	const node = getNode(root, link);
@@ -5368,7 +7395,6 @@ function flushAndStopFlusher(tag) {
 try {
 	mc.world.afterEvents.playerLeave.subscribe(event => {
 		Mailbox.markLeft(event.playerId);
-		if (event.player) clearActionFormPickState(event.player);
 		if (mc.world.getAllPlayers().length === 0) flushAndStopFlusher("playerLeave.last");
 	});
 } catch (e) { log.err("disk", e, { action: "playerLeave.flush.subscribe" }); }
