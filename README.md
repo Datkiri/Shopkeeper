@@ -211,7 +211,7 @@ Các ô điều khiển trong Shop Manager:
 |---|---|
 | **Mô tả** | Đổi giao diện đang dùng giữa **ActionForm** và **Chest UI**, hoặc xem giao diện hiện tại. |
 | **Quyền** | `Admin` (op) **và** tag `admin`. Không cần bật cheats (`cheatsRequired: false`). |
-| **Cách dùng** | `/e:ui actionform` · `/e:ui chest` · `/e:ui status`. Tham số là enum `shopkeeper:ui_mode` nên có autocomplete; giá trị không phân biệt hoa/thường. |
+| **Cách dùng** | `/e:ui actionform` · `/e:ui chest` · `/e:ui status`. Tham số là enum `e:ui_mode` (đăng ký bằng `registerEnum` trước khi đăng ký lệnh) nên có autocomplete; giá trị không phân biệt hoa/thường. |
 | **Lưu** | Dynamic Property `shopkeeper:ui-mode`, giữ nguyên qua reload/join lại. |
 | **Thông báo** | Admin nhận kết quả qua chat; các admin khác đang online nhận broadcast khi chế độ đổi. |
 
