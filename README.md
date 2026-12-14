@@ -6,7 +6,7 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 |---|---|
 | **Phiên bản Behavior Pack** | `1.4.0` |
 | **Phiên bản Resource Pack** | `1.6.0` |
-| **Giao diện** | **ActionForm (mặc định)** hoặc Chest UI — đổi bằng `/scriptevent shopkeeper:ui <actionform\|chest\|status>` |
+| **Giao diện** | **ActionForm (mặc định)** hoặc Chest UI — đổi bằng `/e:ui <actionform\|chest\|status>` |
 | **Engine tối thiểu** | Minecraft Bedrock `1.26.32` |
 | **Script API** | `@minecraft/server` `2.9.0` (bản chính thức / stable), `@minecraft/server-ui` `2.1.0` |
 | **Ngôn ngữ giao diện** | 36 ngôn ngữ (`en_US`, `vi_VN`, `zh_CN`, `ja_JP`, `ko_KR`, `ru_RU`, …) |
@@ -205,7 +205,19 @@ Các ô điều khiển trong Shop Manager:
 | **Thông báo** | `§e[Shopkeeper] Merging entities (Migration)...` → `§a[Shopkeeper] Completed merging %s old storage entities!` → nếu có shop lỗi: `§eCould not migrate %s shop(s). Old storage was retained for recovery.` |
 | **Khuyến nghị** | Backup world trước khi chạy. Dùng khi world có nhiều storage entity rời rạc từ bản cũ; không cần chạy trên world mới. |
 
-#### 4. Các lệnh `/scriptevent` (chỉ admin)
+#### 4. `/e:ui` *(admin)*
+
+| | |
+|---|---|
+| **Mô tả** | Đổi giao diện đang dùng giữa **ActionForm** và **Chest UI**, hoặc xem giao diện hiện tại. |
+| **Quyền** | `Admin` (op) **và** tag `admin`. Không cần bật cheats (`cheatsRequired: false`). |
+| **Cách dùng** | `/e:ui actionform` · `/e:ui chest` · `/e:ui status`. Tham số là enum `shopkeeper:ui_mode` nên có autocomplete; giá trị không phân biệt hoa/thường. |
+| **Lưu** | Dynamic Property `shopkeeper:ui-mode`, giữ nguyên qua reload/join lại. |
+| **Thông báo** | Admin nhận kết quả qua chat; các admin khác đang online nhận broadcast khi chế độ đổi. |
+
+> Trước bản này việc đổi giao diện chạy qua `/scriptevent shopkeeper:ui` — scriptevent đã được bỏ hẳn, dùng `/e:ui` thay thế.
+
+#### 5. Các lệnh `/scriptevent` (chỉ admin)
 
 Scriptevent là cơ chế lệnh của Script API Bedrock, dùng để gọi các tác vụ tiện ích không có custom command riêng.
 
@@ -221,14 +233,14 @@ Addon chứa **cả hai** giao diện trong cùng một BP/RP. Admin chọn giao
 
 | Lệnh | Chức năng |
 |---|---|
-| `/scriptevent shopkeeper:ui actionform` | Chuyển sang ActionForm (form nút bấm). **Item bán** và **nguyên liệu** chọn bằng cách cầm item + right-click; các luồng admin khác cần lấy item từ túi (tạo trade, đặt item vào slot Folder Set, thay nguyên liệu từ giao diện Chest UI) mở danh sách ActionForm phân trang thay cho lưới 54 slot. |
-| `/scriptevent shopkeeper:ui chest` | Chuyển về Chest UI. |
-| `/scriptevent shopkeeper:ui status` | Báo giao diện hiện tại, không thay đổi. |
+| `/e:ui actionform` | Chuyển sang ActionForm (form nút bấm). **Item bán** và **nguyên liệu** chọn bằng cách cầm item + right-click; các luồng admin khác cần lấy item từ túi (tạo trade, đặt item vào slot Folder Set, thay nguyên liệu từ giao diện Chest UI) mở danh sách ActionForm phân trang thay cho lưới 54 slot. |
+| `/e:ui chest` | Chuyển về Chest UI. |
+| `/e:ui status` | Báo giao diện hiện tại, không thay đổi. |
 
 - **Mặc định**: `actionform` **cho world chưa từng lưu DP**. World đã lưu `chest` hoặc `actionform` trước đó **giữ nguyên lựa chọn cũ** — nâng cấp addon không làm đổi giao diện đang dùng.
 - **Lưu**: Dynamic Property `shopkeeper:ui-mode` — giữ nguyên qua reload world / join lại. Giá trị lạ/corrupt tự động đặt lại `actionform`.
 - **Yêu cầu**: tag `admin`. Player thường bị từ chối; giá trị không phân biệt hoa/thường.
-- **Cheats tắt**: `/scriptevent` cần cheats. Dùng nút **"Giao diện"** trong form **Settings** của một trade (admin) — nút này gọi cùng hàm `setUiMode()` và cũng kiểm tra `admin`. Nút bấm chuyển đổi giữa hai chế độ.
+- **Cheats tắt**: `/e:ui` là custom command khai báo `cheatsRequired: false` nên op vẫn dùng được khi world tắt cheats. Ngoài ra vẫn có nút **"Giao diện"** trong form **Settings** của một trade (admin) — nút này gọi cùng hàm `setUiMode()` và cũng kiểm tra `admin`.
 - Admin nhận thông báo chế độ khi join world và khi có admin khác đổi chế độ (`player.sendMessage`, không dùng title/actionbar).
 - Ở chế độ ActionForm, node Folder Set được hiển thị như thư mục thường và lore `UI: /scriptevent namespace:…` bị bỏ.
 

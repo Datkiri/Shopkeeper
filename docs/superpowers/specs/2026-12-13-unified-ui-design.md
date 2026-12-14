@@ -4,6 +4,10 @@
 **Status**: draft for builder-check → owner approval
 **Owner decision already given**: admin switches between the two UIs via an in-game command.
 
+> **Update (shipped):** the switch command is now the custom command `/e:ui <actionform|chest|status>`
+> (`registerUiModeCommand` in `main.js`, `cheatsRequired: false`). Every `/scriptevent shopkeeper:ui …`
+> reference below is the original draft and is kept only as history — the scriptevent handler was removed.
+
 ---
 
 ## 1. Intent & why

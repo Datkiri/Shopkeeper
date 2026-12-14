@@ -6074,7 +6074,63 @@ mc.system.beforeEvents?.startup?.subscribe(init => {
 			mc.system.run(() => migrateEntitiesCommand(player).catch(error => log.err("mig", error, { action: "migrateEntitiesCommand" })));
 		}
 	});
+
+	// /e:ui <actionform|chest|status> — thay hẳn scriptevent shopkeeper:ui.
+	registerUiModeCommand(init.customCommandRegistry);
 });
+
+/**
+ * Đăng ký `/e:ui <actionform|chest|status>` — lệnh admin đổi giao diện.
+ *
+ * Trước đây việc này chạy qua `/scriptevent shopkeeper:ui`, tức là vẫn cần bật
+ * cheats mới dùng được. Custom command có `cheatsRequired: false` + quyền Admin
+ * nên op vẫn đổi được giao diện trên server tắt cheats.
+ *
+ * Tham số là enum `shopkeeper:ui_mode` để có autocomplete; nếu registry không
+ * nhận Enum (bản @minecraft/server cũ) thì đăng ký lại bằng String — giá trị
+ * vẫn được setUiMode() kiểm tra lại nên không nới lỏng validate.
+ * @param {object} registry init.customCommandRegistry
+ */
+function registerUiModeCommand(registry) {
+	const enumName = "shopkeeper:ui_mode";
+	let modeParam = { name: "mode", type: mc.CustomCommandParamType?.String };
+	try {
+		registry.registerEnum(enumName, ["actionform", "chest", "status"]);
+		// Tên tham số trùng tên enum ⇒ không cần `enumName` (field còn pre-release).
+		modeParam = { name: enumName, type: mc.CustomCommandParamType.Enum };
+	} catch (error) {
+		log.w("ui", "uiMode: registerEnum failed, dùng tham số String", {});
+	}
+	try {
+		registry.registerCommand({
+			name: "e:ui",
+			description: "Đổi giao diện Shopkeeper: actionform | chest | status (admin)",
+			permissionLevel: mc.CommandPermissionLevel.Admin,
+			cheatsRequired: false,
+			mandatoryParameters: [modeParam]
+		}, (origin, args) => {
+			const player = origin.sourceEntity;
+			if (!(player instanceof mc.Player)) return;
+			const raw = String(args?.[0] ?? "").trim().toLowerCase();
+			mc.system.run(() => {
+				const isStatus = raw === "status";
+				// setUiMode/getUiModeStatus tự kiểm tra tag "admin" tại thời điểm gọi.
+				const outcome = isStatus ? getUiModeStatus(mc.world, player) : setUiMode(mc.world, raw, player);
+				player.sendMessage(outcome.message);
+				if (!outcome.ok || isStatus) return;
+				for (const admin of mc.world.getAllPlayers()) {
+					if (admin === player || !isAdminNow(admin)) continue;
+					admin.sendMessage({ rawtext: [
+						{ translate: "shopkeeper.prefix" },
+						{ translate: "shopkeeper.ui.mode.broadcast", with: [player.name, outcome.mode] }
+					] });
+				}
+			});
+		});
+	} catch (error) {
+		log.err("ui", error, { action: "registerUiModeCommand" });
+	}
+}
 
 async function migrateEntitiesCommand(player) {
 	player.sendMessage({ rawtext: [{ translate: "shopkeeper.prefix" }, { translate: "shopkeeper.migration.start" }] });
@@ -7189,28 +7245,8 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 	});
 });
 
-// /scriptevent shopkeeper:ui <actionform|chest|status> — admin only.
-mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
-	if (ev.id !== "shopkeeper:ui") return;
-	const player = ev.sourceEntity;
-	if (!player || player.typeId !== "minecraft:player" || !isAdminNow(player)) return;
-	const raw = String(ev.message ?? "").trim();
-	mc.system.run(() => {
-		if (!isAdminNow(player)) return; // re-check after deferral
-		const isStatus = raw.toLowerCase() === "status";
-		const outcome = isStatus ? getUiModeStatus(mc.world, player) : setUiMode(mc.world, raw, player);
-		player.sendMessage(outcome.message);
-		if (outcome.ok && !isStatus) {
-			for (const admin of mc.world.getAllPlayers()) {
-				if (admin === player || !isAdminNow(admin)) continue;
-				admin.sendMessage({ rawtext: [
-					{ translate: "shopkeeper.prefix" },
-					{ translate: "shopkeeper.ui.mode.broadcast", with: [player.name, outcome.mode] }
-				] });
-			}
-		}
-	});
-});
+// Đổi giao diện: dùng custom command `/e:ui <actionform|chest|status>`
+// (registerUiModeCommand ở khối startup) — không còn scriptevent shopkeeper:ui.
 
 // Admin quick-spawn: create an NPC at the admin's feet and open the shared shop setup form.
 mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
