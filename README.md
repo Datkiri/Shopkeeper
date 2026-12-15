@@ -4,8 +4,9 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 
 | | |
 |---|---|
-| **Phiên bản Behavior Pack** | `1.3.1` |
-| **Phiên bản Resource Pack** | `1.5.1` |
+| **Release ổn định mới nhất** | [`v1.3.2`](https://github.com/Datkiri/Shopkeeper/releases/tag/v1.3.2) |
+| **Phiên bản Behavior Pack (manifest)** | `1.3.1` |
+| **Phiên bản Resource Pack (manifest)** | `1.5.1` |
 | **Engine tối thiểu** | Minecraft Bedrock `1.26.32` |
 | **Script API** | `@minecraft/server` `2.9.0` (bản chính thức / stable), `@minecraft/server-ui` `2.1.0` |
 | **Ngôn ngữ giao diện** | 36 ngôn ngữ (`en_US`, `vi_VN`, `zh_CN`, `ja_JP`, `ko_KR`, `ru_RU`, …) |
@@ -37,14 +38,14 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 ## Yêu cầu
 
 - Minecraft Bedrock Edition **1.26.32** hoặc mới hơn (engine tối thiểu ghi trong cả hai manifest).
-- Bật **Experimental Features / Beta APIs** nếu cần thiết theo phiên bản client (addon dùng Script API 2.9.0 chính thức).
+- Bản stable dùng Script API `2.9.0` **chính thức**, không yêu cầu bật **Beta APIs**. Nếu client/world yêu cầu Experimental Features để chạy script/custom command, bật Experimental Features rồi rejoin world.
 - `@minecraft/server@2.9.0` và `@minecraft/server-ui@2.1.0` — đã được khai báo trong `Shopkeeper Behavior Pack/manifest.json`.
 
 ---
 
 ## Cài đặt
 
-1. Tải file `Shopkeeper Behavior Pack.mcaddon` từ mục **Releases** của repository (hoặc tự build — xem bên dưới).
+1. Tải file `.mcaddon` từ mục **Releases** của repository (bản ổn định mới nhất: [`v1.3.2`](https://github.com/Datkiri/Shopkeeper/releases/tag/v1.3.2); hoặc tự build — xem bên dưới).
 2. Mở file `.mcaddon` bằng Minecraft Bedrock để import cả Behavior Pack và Resource Pack.
 3. Tạo world mới (hoặc mở world cũ), vào **Settings → World → Behaviors Packs** và kích hoạt **Shopkeeper MCPE** (Behavior Pack).
 4. Vào **Settings → World → Resource Packs** và kích hoạt **Shopkeeper MCPE** (Resource Pack).
@@ -307,9 +308,9 @@ mv /tmp/shopkeeper.mcaddon "Shopkeeper Behavior Pack.mcaddon"
 unzip -t "Shopkeeper Behavior Pack.mcaddon" | tail -2
 ```
 
-### Build 3 bản Minecraft
+### Build 6 bản Minecraft
 
-Script API không nhận diện được phiên bản game, nên mỗi bản là một file riêng. Đóng gói từ source tạm (không làm thay đổi source gốc), thay `typeIds.js` bằng commit tương ứng từ Chest UI:
+Script API không nhận diện được phiên bản game, nên mỗi bản là một file riêng. Đóng gói từ source tạm (không làm thay đổi source gốc), thay `typeIds.js` bằng commit tương ứng từ Chest UI (riêng 1.26.60/1.26.70 dùng file tự fork trong repo):
 
 ```bash
 cd /path/to/Shopkeeper
@@ -361,7 +362,7 @@ build_self 1.26.60
 build_self 1.26.70
 ```
 
-> Lưu ý: `--depth 50` đủ để fetch 3 commit trên; nếu repo sâu hơn hãy dùng `git clone` thường. Với bản 26.60/26.70 không cần clone — typeIds đã có trong `build/typeids/`.
+> Lưu ý: `--depth 50` đủ để fetch các commit trên; nếu repo sâu hơn hãy dùng `git clone` thường. Với bản 26.60/26.70 không cần clone — typeIds đã có trong `build/typeids/`.
 
 Kiểm tra nhanh sau khi build:
 
@@ -409,8 +410,10 @@ node tests/run-all.mjs
 ```
 
 Bao gồm:
-- `mailbox-claiming.test.mjs` — 15 test: partial claim / túi đầy / addItem lỗi / spawn lỗi đều khôi phục `ready`; `recoverClaiming()` xử lý entry `claiming` sau reload.
-- `storage-settle.test.mjs` — 9 test: baseline withdraw, rollback túi đầy, và các nhánh `settle()` thất bại (không báo `ok` giả, item không mất).
+- `mailbox-claiming.test.mjs` — 15 assertion: partial claim / túi đầy / addItem lỗi / spawn lỗi đều khôi phục `ready`; `recoverClaiming()` xử lý entry `claiming` sau reload.
+- `storage-settle.test.mjs` — 9 assertion: baseline withdraw, rollback túi đầy, và các nhánh `settle()` thất bại (không báo `ok` giả, item không mất).
+
+Tổng cộng 24 assertion.
 
 ---
 
