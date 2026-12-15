@@ -14,6 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import zlib from "node:zlib";
+import { buildLangSource } from "./gen-lang.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const BP = "Shopkeeper Behavior Pack";
@@ -35,11 +36,83 @@ const wBP = path.join(work, BP), wRP = path.join(work, RP);
 fs.cpSync(path.join(ROOT, BP), wBP, { recursive: true });
 fs.cpSync(path.join(ROOT, RP), wRP, { recursive: true });
 
-// 1. inject module
+// 1. inject modules
 fs.copyFileSync(
   path.join(ROOT, "virtual-container-beta", "virtualTradeUi.js"),
   path.join(wBP, "scripts", "virtualTradeUi.js"),
 );
+fs.copyFileSync(
+  path.join(ROOT, "virtual-container-beta", "virtualChestForm.js"),
+  path.join(wBP, "scripts", "virtualChestForm.js"),
+);
+// Bundle vi/en texts from the CURRENT RP .lang files so {translate} fragments
+// render inside VirtualContainer ItemStacks (nameTag/lore are plain strings).
+fs.writeFileSync(
+  path.join(wBP, "scripts", "virtualChestFormLang.js"),
+  buildLangSource(wRP),
+);
+
+// 1b. redirect ChestFormData imports to the VirtualContainer-backed class.
+//     Extension screens live in scripts/extensions/, main.js in scripts/.
+function patchFile(absPath, patches, guard) {
+  const raw = fs.readFileSync(absPath, "utf8");
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  let text = eol === "\r\n" ? raw.split("\r\n").join("\n") : raw;
+  if (guard && text.includes(guard)) throw new Error(`${path.basename(absPath)} already patched (idempotency guard)`);
+  for (const [anchor, replacement] of patches) {
+    if (!text.includes(anchor)) throw new Error(`${path.basename(absPath)} anchor not found: ${anchor.slice(0, 60)}`);
+    text = text.replace(anchor, replacement);
+  }
+  fs.writeFileSync(absPath, eol === "\r\n" ? text.replace(/\n/g, "\r\n") : text);
+  return text;
+}
+
+const extDir = path.join(wBP, "scripts", "extensions");
+patchFile(path.join(extDir, "folderSetUi.js"), [[
+  'import { ChestFormData } from "./forms";',
+  'import { ChestFormData } from "../virtualChestForm.js";',
+]], "virtualChestForm.js");
+patchFile(path.join(extDir, "mailboxUi.js"), [[
+  'import { ChestFormData } from "./forms.js";',
+  'import { ChestFormData } from "../virtualChestForm.js";',
+]], "virtualChestForm.js");
+patchFile(path.join(extDir, "policyAdminUi.js"), [[
+  'import { ChestFormData } from "./forms.js";',
+  'import { ChestFormData } from "../virtualChestForm.js";',
+]], "virtualChestForm.js");
+
+// 1c. lock the beta build to Chest UI: /e:ui and the settings toggle stay
+//     harmless instead of switching back to ActionForm (which would hide the
+//     VirtualContainer grid behind an ActionForm again).
+{
+  const uiModePath = path.join(extDir, "uiMode.js");
+  let uiMode = fs.readFileSync(uiModePath, "utf8");
+  const eol = uiMode.includes("\r\n") ? "\r\n" : "\n";
+  if (eol === "\r\n") uiMode = uiMode.split("\r\n").join("\n");
+  if (uiMode.includes("BETA VirtualContainer")) throw new Error("uiMode.js already patched (idempotency guard)");
+
+  const getAnchor = "export function getUiMode(worldRef) {";
+  if (!uiMode.includes(getAnchor)) throw new Error("uiMode.js getUiMode anchor not found");
+  uiMode = uiMode.replace(getAnchor, getAnchor + "\n\t// BETA VirtualContainer: luôn dùng Chest UI (container ảo).\n\treturn UI_MODE_CHEST;");
+
+  const setAnchor = '\tconst normalized = typeof mode === "string" ? mode.trim().toLowerCase() : "";';
+  if (!uiMode.includes(setAnchor)) throw new Error("uiMode.js setUiMode anchor not found");
+  uiMode = uiMode.replace(setAnchor,
+    '\t// BETA VirtualContainer: khoá Chest UI, không cho đổi sang ActionForm.\n'
+    + '\treturn { ok: false, mode: UI_MODE_CHEST, message: { rawtext: [{ translate: "shopkeeper.prefix" }, { text: "Bản BETA VirtualContainer luôn dùng Chest UI (container ảo)." }] } };\n'
+    + setAnchor);
+
+  const afAnchor = `export function isActionFormMode(worldRef) {
+\treturn getUiMode(worldRef) === UI_MODE_ACTIONFORM;
+}`;
+  if (!uiMode.includes(afAnchor)) throw new Error("uiMode.js isActionFormMode anchor not found");
+  uiMode = uiMode.replace(afAnchor, `export function isActionFormMode(worldRef) {
+\t// BETA VirtualContainer: Chest UI (container ảo) luôn bật.
+\treturn false;
+}`);
+
+  fs.writeFileSync(uiModePath, eol === "\r\n" ? uiMode.replace(/\n/g, "\r\n") : uiMode);
+}
 
 // 2. patch main.js
 // Worktree này checkout bằng core.autocrlf=true nên main.js là CRLF, trong khi
@@ -54,8 +127,13 @@ const importAnchor = 'import * as mc from "@minecraft/server";';
 if (!main.includes(importAnchor)) throw new Error("main.js import anchor not found");
 if (main.includes("virtualTradeUi.js")) throw new Error("main.js already patched (idempotency guard)");
 main = main.replace(importAnchor,
-  importAnchor + '\nimport { initVirtualTradeUi, openVirtualTradeUi, virtualTradeUiStats } from "./virtualTradeUi.js";',
+  importAnchor + '\nimport { initVirtualTradeUi, openVirtualTradeUi, virtualTradeUiStats } from "./virtualTradeUi.js";'
+  + '\nimport { ChestFormData, initVirtualChestForm, virtualChestFormStats } from "./virtualChestForm.js";',
 );
+// Drop the stable ChestFormData import (now imported from ./virtualChestForm.js).
+const formsImport = 'import { ChestFormData } from "./extensions/forms";';
+if (!main.includes(formsImport)) throw new Error("main.js ChestFormData import anchor not found");
+main = main.replace(formsImport, "// ChestFormData -> ./virtualChestForm.js (BETA VirtualContainer)");
 
 // Init right after the stores are created (all deps defined above, enhancedTradeUi is hoisted).
 const storeAnchor = 'const policyStore = createPolicyStore(mc.world, tradeStore);';
@@ -73,7 +151,10 @@ const vcUiReady = initVirtualTradeUi({
   },
   openTrade: enhancedTradeUi,
   log,
-});`);
+});
+// BETA VirtualContainer ChestFormData: mọi màn Chest UI render qua container ảo.
+// Early-execution safe (wiring queued vào system.run), không đọc mc.world ở đây.
+const vcFormReady = initVirtualChestForm({ log });`);
 
 // Scriptevent to open the grid (beta-only command namespace).
 const evAnchor = 'mc.system.afterEvents.scriptEventReceive.subscribe(ev => {\n\tif (!ev.id.startsWith("namespace:")) return;';
@@ -95,7 +176,7 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 	if (ev.id !== "shopkeeperbeta:vcstats") return;
 	const player = ev.sourceEntity;
 	if (!player || player.typeId !== "minecraft:player" || !isAdminNow(player)) return;
-	mc.system.run(() => player.sendMessage("§7[Shopkeeper Beta] " + JSON.stringify(virtualTradeUiStats())));
+	mc.system.run(() => player.sendMessage("§7[Shopkeeper Beta] " + JSON.stringify({ trade: virtualTradeUiStats(), form: virtualChestFormStats() })));
 });
 
 ` + evAnchor);

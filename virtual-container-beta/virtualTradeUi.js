@@ -588,6 +588,12 @@ function reconcile(player, taken, placed, baseline) {
   try {
     if (typeof player.isValid === "function" ? !player.isValid() : player.isValid === false) return;
   } catch (_) { return; }
+  // Return placed FIRST so an icon moved between two slots (restored with a
+  // fresh clone) is back in the bag when the baseline-guarded reclaim runs —
+  // otherwise moving icons around would mint a free copy of the item.
+  if (placed) {
+    try { returnToPlayer(player, placed); } catch (e) { log("return placed failed", { error: errText(e) }); }
+  }
   if (taken) {
     try {
       let left = reclaimFromPlayer(player, taken, baseline);
@@ -600,9 +606,6 @@ function reconcile(player, taken, placed, baseline) {
     } catch (e) {
       log("reclaim failed", { error: errText(e) });
     }
-  }
-  if (placed) {
-    try { returnToPlayer(player, placed); } catch (e) { log("return placed failed", { error: errText(e) }); }
   }
 }
 
