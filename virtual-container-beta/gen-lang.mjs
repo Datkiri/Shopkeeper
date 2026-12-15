@@ -33,18 +33,21 @@ export function parseLangFile(text) {
   return out;
 }
 
-/** Build the JS module source for both bundled locales. */
+/** Build the JS module source for every shipped locale (texts/*.lang). */
 export function buildLangSource(rpDir) {
   const texts = path.join(rpDir, "texts");
-  const viPath = path.join(texts, "vi_VN.lang");
-  const enPath = path.join(texts, "en_US.lang");
-  const vi = parseLangFile(fs.readFileSync(viPath, "utf8"));
-  const en = parseLangFile(fs.readFileSync(enPath, "utf8"));
+  const files = fs.readdirSync(texts).filter(f => f.toLowerCase().endsWith(".lang")).sort();
+  const byLocale = {};
+  for (const file of files) {
+    const code = file.slice(0, -".lang".length);
+    byLocale[code] = parseLangFile(fs.readFileSync(path.join(texts, file), "utf8"));
+  }
   return [
-    "// AUTO-GENERATED from Shopkeeper Resource Pack/texts/{vi_VN,en_US}.lang",
+    "// AUTO-GENERATED from Shopkeeper Resource Pack/texts/*.lang",
     "// by virtual-container-beta/gen-lang.mjs — do not edit by hand.",
-    `export const LANG_VI = ${JSON.stringify(vi)};`,
-    `export const LANG_EN = ${JSON.stringify(en)};`,
+    `export const LANG_BY_LOCALE = ${JSON.stringify(byLocale)};`,
+    'export const LANG_VI = LANG_BY_LOCALE["vi_VN"] || {};',
+    'export const LANG_EN = LANG_BY_LOCALE["en_US"] || {};',
     "",
   ].join("\n");
 }
@@ -57,6 +60,6 @@ if (isMain) {
   const outPath = path.join(here, "virtualChestFormLang.js");
   const source = buildLangSource(rpDir);
   fs.writeFileSync(outPath, source);
-  const viCount = (source.match(/LANG_VI = /) ? Object.keys(JSON.parse(source.split("LANG_VI = ")[1].split(";\n")[0])).length : 0);
-  console.log(`Generated ${path.relative(root, outPath)} (${source.length} bytes, ${viCount} keys)`);
+  const viCount = Object.keys(JSON.parse(source.split("export const LANG_BY_LOCALE = ")[1].split(";\n")[0])).length;
+  console.log(`Generated ${path.relative(root, outPath)} (${source.length} bytes, ${viCount} locales)`);
 }

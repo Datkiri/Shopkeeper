@@ -119,6 +119,34 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   eq("viewer released", c.getViewers().length, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* B2. Locale selection: clientSystemInfo.locale drives translations   */
+/* ------------------------------------------------------------------ */
+{
+  const locPlayer = new mc.Player("LocaleTester");
+  const mk = (loc) => {
+    locPlayer.clientSystemInfo = { locale: loc };
+    const form = new ChestFormData("54").title("Loc")
+      .button(0, { translate: "shopkeeper.back" }, { translate: "shopkeeper.back.hint" }, "textures/ui/arrow_left", 1);
+    const p = form.show(locPlayer);
+    flush();
+    const c = mc.__created.at(-1);
+    const out = { name: c.getItem(0)?.nameTag, lore: c.getItem(0)?.getLore() };
+    closeVirtualChestForm(locPlayer);
+    flush();
+    return p.then(() => out);
+  };
+  const en = await mk("en_US");
+  eq("en_US name from clientSystemInfo.locale", en.name, "§r§aBack");
+  eq("en_US lore from clientSystemInfo.locale", en.lore, ["§r§l§6|§r§e Click to go back"]);
+  const ja = await mk("ja_JP");
+  eq("ja_JP name from clientSystemInfo.locale", ja.name, "§r§a戻る");
+  const fr = await mk("fr");
+  eq("locale prefix fallback fr -> fr_FR", fr.name, "§r§aRetour");
+  const unknown = await mk("xx_YY");
+  eq("unknown locale falls back to English", unknown.name, "§r§aBack");
+}
+
 // title 256-byte cap
 {
   const long = "Shop Đặc Biệt Rất Dài ".repeat(20);

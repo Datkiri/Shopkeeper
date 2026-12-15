@@ -41,7 +41,7 @@
  */
 
 import * as mc from "@minecraft/server";
-import { LANG_VI, LANG_EN } from "./virtualChestFormLang.js";
+import { LANG_BY_LOCALE, LANG_VI, LANG_EN } from "./virtualChestFormLang.js";
 
 const MAX_SLOTS = 54;                 // VirtualContainer hard limit
 const MAX_TITLE_BYTES = 256;          // create() caps the title by UTF-8 bytes
@@ -233,14 +233,36 @@ function truncateTitle(s) {
 /* RawText flattening + bundled translations                           */
 /* ------------------------------------------------------------------ */
 
+function clientLocale(player) {
+  // @minecraft/server 2.x exposes the client language on clientSystemInfo;
+  // Player.locale does not exist there (kept as fallback for older/mock builds).
+  try {
+    const loc = player?.clientSystemInfo?.locale;
+    if (typeof loc === "string" && loc.trim()) return loc.trim();
+  } catch (_) {}
+  try {
+    const loc = player?.locale;
+    if (typeof loc === "string" && loc.trim()) return loc.trim();
+  } catch (_) {}
+  return "";
+}
+
 function langPackFor(player) {
-  let loc = "";
-  try { loc = String(player?.locale ?? ""); } catch (_) {}
-  const lower = loc.toLowerCase();
-  if (lower.startsWith("vi")) return { primary: LANG_VI, secondary: LANG_EN };
-  if (lower) return { primary: LANG_EN, secondary: LANG_VI };
+  const raw = clientLocale(player).replace(/-/g, "_");
   // No locale information: default to Vietnamese (the addon's primary texts).
-  return { primary: LANG_VI, secondary: LANG_EN };
+  if (!raw) return { primary: LANG_VI, secondary: LANG_EN };
+  const lower = raw.toLowerCase();
+  const codes = Object.keys(LANG_BY_LOCALE);
+  let code = codes.find(c => c.toLowerCase() === lower);
+  if (!code) {
+    const prefix = lower.split("_")[0];
+    code = codes.find(c => c.toLowerCase().split("_")[0] === prefix);
+  }
+  if (!code) return { primary: LANG_EN, secondary: LANG_VI };
+  return {
+    primary: LANG_BY_LOCALE[code],
+    secondary: code.toLowerCase() === "en_us" ? LANG_VI : LANG_EN,
+  };
 }
 
 function lookupLang(lang, key) {

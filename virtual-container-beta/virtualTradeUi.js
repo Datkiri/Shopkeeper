@@ -42,7 +42,7 @@
  */
 
 import * as mc from "@minecraft/server";
-import { LANG_VI, LANG_EN } from "./virtualChestFormLang.js";
+import { LANG_BY_LOCALE, LANG_VI, LANG_EN } from "./virtualChestFormLang.js";
 
 const GRID_SIZE = 54;              // VirtualContainer hard limit is 54 slots.
 const ITEMS_PER_PAGE = 45;         // Reserve the last row for nav/footer.
@@ -94,13 +94,33 @@ function msg(player, text) {
 /* Localisation (bundled vi/en table, same source as virtualChestForm) */
 /* ------------------------------------------------------------------ */
 
+function clientLocale(player) {
+  try {
+    const loc = player?.clientSystemInfo?.locale;
+    if (typeof loc === "string" && loc.trim()) return loc.trim();
+  } catch (_) {}
+  try {
+    const loc = player?.locale;
+    if (typeof loc === "string" && loc.trim()) return loc.trim();
+  } catch (_) {}
+  return "";
+}
+
 function langPackFor(player) {
-  let loc = "";
-  try { loc = String(player?.locale ?? ""); } catch (_) {}
-  const lower = loc.toLowerCase();
-  if (lower.startsWith("vi")) return { primary: LANG_VI, secondary: LANG_EN };
-  if (lower) return { primary: LANG_EN, secondary: LANG_VI };
-  return { primary: LANG_VI, secondary: LANG_EN };
+  const raw = clientLocale(player).replace(/-/g, "_");
+  if (!raw) return { primary: LANG_VI, secondary: LANG_EN };
+  const lower = raw.toLowerCase();
+  const codes = Object.keys(LANG_BY_LOCALE);
+  let code = codes.find(c => c.toLowerCase() === lower);
+  if (!code) {
+    const prefix = lower.split("_")[0];
+    code = codes.find(c => c.toLowerCase().split("_")[0] === prefix);
+  }
+  if (!code) return { primary: LANG_EN, secondary: LANG_VI };
+  return {
+    primary: LANG_BY_LOCALE[code],
+    secondary: code.toLowerCase() === "en_us" ? LANG_VI : LANG_EN,
+  };
 }
 
 function lookupLang(lang, key) {

@@ -352,6 +352,20 @@ closeVirtualTradeUi(player);
 flush();
 
 /* ------------------------------------------------------------------ */
+/* P0. Locale selection for nav labels (clientSystemInfo.locale)       */
+/* ------------------------------------------------------------------ */
+{
+  const locPlayer = new mc.Player("LocaleTrade");
+  locPlayer.clientSystemInfo = { locale: "en_US" };
+  openVirtualTradeUi(locPlayer, "shop1", "");
+  flush();
+  const cl = mc.__created.at(-1);
+  ok("en_US nav label translated", cl.getItem(53)?.nameTag.includes("Next page"), cl.getItem(53)?.nameTag);
+  closeVirtualTradeUi(locPlayer);
+  flush();
+}
+
+/* ------------------------------------------------------------------ */
 /* P. Async close: reconcile + openTrade wait for virtualContainerClose */
 /* ------------------------------------------------------------------ */
 clearInv();
