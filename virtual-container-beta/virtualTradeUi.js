@@ -57,6 +57,7 @@ const DEFAULT_TRADE_OPEN_DELAY = 4; // ticks — let the container screen close
 /** @type {null|{loadRoot:Function,getNode:Function,getSellItem:Function,openTrade:Function,log?:object,reconcileDelayTicks?:number,tradeOpenDelayTicks?:number}} */
 let deps = null;
 let wired = false;
+let initQueued = false;
 
 /**
  * player.id -> {
@@ -339,31 +340,52 @@ function renderSlots(session, player) {
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
-/** Wire the beta event handlers once. Safe to call on worlds without the beta API. */
+/**
+ * Wire the beta event handlers once. Safe to call on worlds without the beta API.
+ *
+ * IMPORTANT: this is called at module top level (main.js), i.e. in EARLY
+ * EXECUTION. There, `World::virtualContainerManager` is a native getter that
+ * throws `ReferenceError: ... cannot be used in early execution`. Never read
+ * any `mc.world` property synchronously here — store deps and queue the real
+ * wiring into a system.run() callback (normal execution mode).
+ * Returns true when the init was accepted (wiring happens on the next tick).
+ */
 export function initVirtualTradeUi(options) {
-  if (wired) return true;
-  const mgr = mc.world?.virtualContainerManager;
-  if (!mgr || typeof mgr.create !== "function") return false;
-  const after = mc.world?.afterEvents;
-  if (!after?.virtualContainerItemChange || !after?.virtualContainerClose) return false;
+  if (wired || initQueued) return true;
   deps = options || {};
   try {
-    after.virtualContainerItemChange.subscribe(handleItemChange);
-    after.virtualContainerClose.subscribe(handleClose);
-    // Without this a player who disconnects while the grid is open leaks a
-    // session entry for the rest of the world's life.
-    try { after.playerLeave?.subscribe?.(handlePlayerLeave); } catch (_) {}
-    wired = true;
-    log("handlers wired");
+    mc.system.run(() => {
+      try {
+        const mgr = mc.world?.virtualContainerManager;
+        if (!mgr || typeof mgr.create !== "function") {
+          log("virtual container manager unavailable (stable API world)");
+          return;
+        }
+        const after = mc.world?.afterEvents;
+        if (!after?.virtualContainerItemChange || !after?.virtualContainerClose) return;
+        after.virtualContainerItemChange.subscribe(handleItemChange);
+        after.virtualContainerClose.subscribe(handleClose);
+        // Without this a player who disconnects while the grid is open leaks a
+        // session entry for the rest of the world's life.
+        try { after.playerLeave?.subscribe?.(handlePlayerLeave); } catch (_) {}
+        wired = true;
+        log("handlers wired");
+      } catch (e) {
+        log("virtual container wire failed", { restricted: isRestrictedError(e), error: errText(e) });
+      }
+    });
+    initQueued = true;
     return true;
   } catch (e) {
-    log("virtual container wire failed", { restricted: isRestrictedError(e), error: errText(e) });
+    initQueued = false;
+    log("virtual container init scheduling failed", { error: errText(e) });
     return false;
   }
 }
 
 export function isVirtualTradeUiAvailable() {
-  return !!(mc.world?.virtualContainerManager && wired);
+  // Do NOT touch mc.world here either: callers may run in early execution.
+  return wired;
 }
 
 /**

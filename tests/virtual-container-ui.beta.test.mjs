@@ -105,6 +105,10 @@ ok("getItem readable in restricted mode", (() => {
 /* B. Init / availability                                              */
 /* ------------------------------------------------------------------ */
 ok("init wires with beta API", initVirtualTradeUi(calls) === true);
+// initVirtualTradeUi is called from main.js at module top level (early
+// execution), so it now defers all mc.world access into system.run(). Drain
+// that callback before asserting the wired/available state.
+flush();
 ok("available flag set", isVirtualTradeUiAvailable() === true);
 eq("stats wired", virtualTradeUiStats().wired, true);
 eq("stats sessions empty", virtualTradeUiStats().sessions, 0);
