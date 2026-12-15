@@ -145,6 +145,27 @@ function resetFormatting(line) {
   return s.startsWith("§r") ? s : "§r" + s;
 }
 
+/**
+ * Clear the player's cursor stack (the item the client picked up when the
+ * slot was clicked). Without this the display item stays on the cursor after
+ * the container closes. `clear()` is no-restricted-execution -> call only in
+ * normal execution mode (deferVc / system.run). Returns true if the cursor is
+ * empty afterwards.
+ */
+function clearCursor(player) {
+  try {
+    const comp = player?.getComponent?.("minecraft:cursor_inventory");
+    if (!comp) return false;
+    if (typeof comp.clear === "function") comp.clear();
+    let left = null;
+    try { left = comp.item; } catch (_) { left = null; }
+    return !left || (Number(left.amount ?? 0) <= 0);
+  } catch (e) {
+    logErr("clear cursor failed", e, {});
+    return false;
+  }
+}
+
 const OPEN_REASON_KEYS = {
   ContainerScreenOpen: "shopkeeper.beta.reason.container_open",
   PlayerDead: "shopkeeper.beta.reason.dead",
@@ -783,6 +804,10 @@ function scheduleFlush(session) {
       container.setItem(e.slot, restore ? cloneStack(restore) : undefined);
     }
 
+    // 1b. Clear the cursor stack picked up by the click BEFORE closing the
+    //     screen, otherwise the display item stays on the player's cursor.
+    clearCursor(session.player);
+
     // 2. Aggregate what was taken / placed across all events in this batch.
     const player = session.player;
     const { takenGroups, placedList } = aggregateEvents(events);
@@ -836,6 +861,7 @@ function scheduleFlush(session) {
       try { scheduleReconcilePasses(player, takenGroups, placedList); }
       catch (e2) { logErr("fallback reconcile failed", e2, {}); }
     }
+    clearCursor(player);
     try { session.container?.close?.(player); } catch (_) {}
     finishResolve(session, canceledResponse());
   });
@@ -862,6 +888,7 @@ function finishClick(session) {
   session.state = "closed";
   if (sessions.get(session.id) === session) sessions.delete(session.id);
   const run = () => {
+    clearCursor(player);
     try { scheduleReconcilePasses(player, data.takenGroups, data.placedList); }
     catch (e) { logErr("reconcile after close failed", e, {}); }
     try {

@@ -149,6 +149,25 @@ function resetFormatting(line) {
   return s.startsWith("§r") ? s : "§r" + s;
 }
 
+/**
+ * Clear the player's cursor stack picked up by a click, so the display item
+ * never stays on the cursor after the slot is restored / screen closes.
+ * `clear()` is no-restricted-execution -> call only in normal execution mode.
+ */
+function clearCursor(player) {
+  try {
+    const comp = player?.getComponent?.("minecraft:cursor_inventory");
+    if (!comp) return false;
+    if (typeof comp.clear === "function") comp.clear();
+    let left = null;
+    try { left = comp.item; } catch (_) { left = null; }
+    return !left || (Number(left.amount ?? 0) <= 0);
+  } catch (e) {
+    log("clear cursor failed", { error: errText(e) });
+    return false;
+  }
+}
+
 function decorateDisplay(stack) {
   if (!stack) return stack;
   try {
@@ -891,6 +910,9 @@ function handleItemChange(ev) {
       // 1. Restore the exact display item so the grid never looks modified.
       const restored = navKind ? navItem(navKind, player) : displayItemFor(session, player, entry);
       container.setItem(slot, restored);
+      // 1b. Clear the cursor stack picked up by the click BEFORE anything else
+      //     (and before any close), otherwise the display item stays on the cursor.
+      clearCursor(player);
 
       // 2. Queue the anti-dupe reclaim for EVERY button (nav arrows, folder
       //    icons and trade slots alike — none of them may be kept).
@@ -950,6 +972,7 @@ function handleItemChange(ev) {
       if (sessions.get(player.id) === session) sessions.delete(player.id);
       if (taken) addReclaimGroup(session, taken, baseline);
       scheduleReconcilePasses(session, placed ? [placed] : []);
+      clearCursor(player);
       deferVc(session, "close-after-restore-fail", () => container.close(player));
       msg(player, isRestrictedError(e)
         ? t(player, "shopkeeper.beta.trade.restore.restricted")

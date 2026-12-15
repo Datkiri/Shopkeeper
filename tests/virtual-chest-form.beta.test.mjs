@@ -510,6 +510,32 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
 }
 
 /* ------------------------------------------------------------------ */
+/* L2. Cursor stack is cleared BEFORE the screen closes                */
+/* ------------------------------------------------------------------ */
+{
+  clearInv();
+  const form = new ChestFormData("54").title("Cursor");
+  form.button(10, "Kim cương", undefined, "minecraft:diamond", 1);
+  const p = form.show(player);
+  flush();
+  const c = mc.__created.at(-1);
+  const display = c.getItem(10).clone();
+  const cursor = player.getComponent("minecraft:cursor_inventory");
+  let cursorAtClose = "unset";
+  const origClose = c.close.bind(c);
+  c.close = (pl) => { cursorAtClose = cursor.item; return origClose(pl); };
+  player._cursor.setItem(0, display.clone()); // client picked the item up onto the cursor
+  fireChange(c, 10, display, undefined);
+  flush();
+  const res = await p;
+  eq("cursor: selection resolved", res.selection, 10);
+  eq("cursor: cursor empty when container closes", cursorAtClose, undefined);
+  eq("cursor: cursor empty after flush", cursor.item, undefined);
+  eq("cursor: nothing duplicated into bag", invCount("minecraft:diamond"), 0);
+  eq("cursor: slot restored", c.getItem(10)?.typeId, "minecraft:diamond");
+}
+
+/* ------------------------------------------------------------------ */
 /* M. Async close: reconcile + resolve wait for virtualContainerClose  */
 /* ------------------------------------------------------------------ */
 {

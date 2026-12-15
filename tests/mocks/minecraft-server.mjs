@@ -310,6 +310,14 @@ export class Player extends Entity {
     super("minecraft:player", opts); this.name = name; this.nameTag = opts.nameTag || name;
     this.scoreboardIdentity = { displayName: name, name };
     const inv = new Container(36); this._components["inventory"] = { container: inv }; this._inventory = inv;
+    // Cursor inventory (minecraft:cursor_inventory) — item held on the mouse cursor.
+    const self = this;
+    this._cursor = new Container(1);
+    this._cursorComp = {
+      componentId: "minecraft:cursor_inventory",
+      get item() { return self._cursor.getItem(0) ?? undefined; },
+      clear() { self._cursor.setItem(0, undefined); },
+    };
     this.location = opts.location || { x: 0, y: 64, z: 0 };
   }
   sendMessage(msg) {
@@ -319,7 +327,11 @@ export class Player extends Entity {
   }
   runCommand(cmd) { console.log("[CMD by " + this.name + "] " + cmd); return { successCount: 1 }; }
   getGameMode() { return "survival"; }
-  getComponent(id) { if (id === "inventory" || id === "minecraft:inventory") return this._components["inventory"]; return super.getComponent(id); }
+  getComponent(id) {
+    if (id === "inventory" || id === "minecraft:inventory") return this._components["inventory"];
+    if (id === "cursor_inventory" || id === "minecraft:cursor_inventory") return this._cursorComp;
+    return super.getComponent(id);
+  }
   addExperience(amount) { this._xp = (this._xp || 0) + amount; }
   getTotalXp() { return this._xp || 0; }
   getLevel() { return Math.floor((this._xp || 0) / 100); }

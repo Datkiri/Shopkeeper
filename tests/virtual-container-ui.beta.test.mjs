@@ -366,6 +366,35 @@ flush();
 }
 
 /* ------------------------------------------------------------------ */
+/* O2. Cursor stack is cleared on nav + item clicks                    */
+/* ------------------------------------------------------------------ */
+clearInv();
+openVirtualTradeUi(player, "shop1", "");
+flush();
+const c12 = mc.__created.at(-1);
+const cursor12 = player.getComponent("minecraft:cursor_inventory");
+// nav click: cursor holds the nav icon, grid stays open, cursor is cleared
+const navIcon12 = c12.getItem(53).clone();
+player._cursor.setItem(0, navIcon12.clone());
+click(c12, 53, navIcon12, undefined);
+flush();
+eq("cursor: nav click cleared cursor", cursor12.item, undefined);
+eq("cursor: nav click kept the grid open", virtualTradeUiStats().sessions, 1);
+eq("cursor: nav icon not duplicated into bag", invCount("minecraft:spectral_arrow"), 0);
+// item click: cursor is empty when the container closes to open the trade
+const sell12 = c12.getItem(0).clone();
+let cursorAtClose12 = "unset";
+const origClose12 = c12.close.bind(c12);
+c12.close = (pl) => { cursorAtClose12 = cursor12.item; return origClose12(pl); };
+const openedBefore12 = opened.length;
+player._cursor.setItem(0, sell12.clone());
+click(c12, 0, sell12, undefined);
+flush();
+eq("cursor: cursor empty when grid closes for trade", cursorAtClose12, undefined);
+eq("cursor: trade opened after item click", opened.length, openedBefore12 + 1);
+eq("cursor: item not duplicated into bag", invCount("minecraft:diamond"), 0);
+
+/* ------------------------------------------------------------------ */
 /* P. Async close: reconcile + openTrade wait for virtualContainerClose */
 /* ------------------------------------------------------------------ */
 clearInv();
