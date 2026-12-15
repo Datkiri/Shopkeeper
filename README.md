@@ -5,8 +5,8 @@ Một addon cửa hàng (shop/trade system) hoàn chỉnh cho **Minecraft Bedroc
 | | |
 |---|---|
 | **Release ổn định mới nhất** | [`v1.3.2`](https://github.com/Datkiri/Shopkeeper/releases/tag/v1.3.2) |
-| **Phiên bản Behavior Pack (manifest)** | `1.3.1` |
-| **Phiên bản Resource Pack (manifest)** | `1.5.1` |
+| **Phiên bản Behavior Pack** | `1.3.2` |
+| **Phiên bản Resource Pack** | `1.5.1` |
 | **Engine tối thiểu** | Minecraft Bedrock `1.26.32` |
 | **Script API** | `@minecraft/server` `2.9.0` (bản chính thức / stable), `@minecraft/server-ui` `2.1.0` |
 | **Ngôn ngữ giao diện** | 36 ngôn ngữ (`en_US`, `vi_VN`, `zh_CN`, `ja_JP`, `ko_KR`, `ru_RU`, …) |
@@ -256,7 +256,7 @@ Cách nhanh để tạo trade với đầy đủ 10 item (1 item bán + 9 nguyê
 ```
 Shopkeeper/
 ├── Shopkeeper Behavior Pack/
-│   ├── manifest.json                  # BP manifest, version 1.3.1, engine 1.26.32
+│   ├── manifest.json                  # BP manifest, version 1.3.2, engine 1.26.32
 │   ├── entities/                      # storage_entity, mailbox_entity
 │   ├── items/                         # tool
 │   └── scripts/
