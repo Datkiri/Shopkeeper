@@ -14,6 +14,15 @@ const stableLoader = join(here, "loader.mjs");
 const betaLoader = join(here, "loader-beta.mjs");
 const tests = readdirSync(here).filter(f => f.endsWith(".test.mjs")).sort();
 
+// Static privilege scan: mutating VirtualContainer calls must be deferred
+// out of restricted-execution mode (no-restricted-execution API tag).
+console.log("\n########## vc-privilege-scan ##########");
+const scan = spawnSync(process.execPath, [join(here, "vc-privilege-scan.mjs")], { stdio: "inherit" });
+if (scan.status !== 0) {
+  console.error("VC privilege scan failed — aborting test suite.");
+  process.exit(1);
+}
+
 let failed = 0;
 for (const t of tests) {
   console.log(`\n########## ${t} ##########`);

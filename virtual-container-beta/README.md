@@ -43,6 +43,22 @@ trong world). **Không** thay thế bản stable `v1.3.2`.
 - Hành động "bấm" của player được xử lý bằng cách **khôi phục slot ngay lập tức** rồi gọi
   `enhancedTradeUi`. Mọi logic withdraw/deposit vẫn đi qua code đã test ở bản stable.
 
+### Đã sửa: lỗi "Quyền / Read Only" từ các hàm VirtualContainer
+
+`@minecraft/server 2.13.0-beta` gắn `@privilege no-restricted-execution` cho
+`create` / `open` / `close` / `setItem` — các hàm này **ném lỗi quyền** nếu gọi
+trong *restricted-execution mode*, và callback của `virtualContainerItemChange` /
+`virtualContainerClose` chính là môi trường đó. Bản beta đầu tiên gọi `setItem`
+trực tiếp trong callback rồi nuốt lỗi bằng `catch (_) {}`: vừa gây lỗi quyền, vừa
+**lặng lẽ làm hỏng bước khôi phục ô** (nguy hiểm vì ô bị lấy nhưng vẫn hiện đồ).
+
+Cách sửa:
+- Mọi lời gọi thay đổi (`create` / `open` / `close` / `setItem`) đều đi qua
+  `deferVc()` → `system.run()` (chạy ở chế độ thường, được phép ghi).
+- Lỗi được **phân loại và log rõ ràng** (`restricted: true/false`), không còn nuốt.
+- Nếu khôi phục ô thất bại → **đóng bảng + báo player** thay vì để ô bị lấy treo.
+- `session.busy` chặn click trong lúc restore/render còn chờ → tránh lấy đôi.
+
 ## Giới hạn đã biết
 
 - Chỉ liệt kê item nodes ở **một cấp folder** (giống hành vi Chest UI cũ; category
@@ -62,4 +78,17 @@ node tests/run-all.mjs
 
 Script build **copy** BP/RP từ source stable sang thư mục tạm, chèn module, patch
 `main.js` (import + init + scriptevent) có assert, rồi bump manifest — source stable
-không bị sửa. 31 assertion beta + 24 assertion stable đều pass.
+không bị sửa.
+
+`node tests/run-all.mjs` chạy **static privilege scan** trước: quét mọi lời gọi
+thay đổi của VirtualContainer, đảm bảo nằm trong `deferVc()` và không bị `catch`
+rỗng nuốt (`tests/vc-privilege-scan.mjs`). Sau đó chạy 79 assertion beta (mock mô
+phỏng restricted-execution: mutator ném lỗi, event chạy restricted, `system.run`
+thoát restricted, **cộng** folder/Back, title 256 **byte**, anti-dupe baseline và
+`playerLeave`) + 24 assertion stable. Tất cả pass.
+
+Chạy riêng bộ beta:
+
+```
+node --experimental-loader ./tests/loader-beta.mjs tests/virtual-container-ui.beta.test.mjs
+```
