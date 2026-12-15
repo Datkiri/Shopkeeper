@@ -63,6 +63,7 @@ const calls = {
   // Zero delays so flush() drives the deferred work deterministically.
   reconcileDelayTicks: 0,
   tradeOpenDelayTicks: 0,
+  reclaimRetryTicks: [],
 };
 
 const click = (container, slot, before, after) => sig.change.fire({
@@ -186,16 +187,19 @@ eq("back to page 1 slot0 amount", c2.getItem(0)?.amount, 1);
 click(c2, 53, c2.getItem(53), undefined); // next again
 flush();
 eq("folder rendered at page2 slot5", c2.getItem(5)?.typeId, "minecraft:chest");
-eq("folder label", c2.getItem(5)?.nameTag, "Nhóm A");
-eq("folder lore", c2.getItem(5)?.getLore(), ["Mô tả nhóm", "Dòng hai"]);
+eq("folder label", c2.getItem(5)?.nameTag, "§rNhóm A");
+eq("folder lore", c2.getItem(5)?.getLore(), ["§rMô tả nhóm", "§rDòng hai"]);
 
-click(c2, 5, c2.getItem(5), undefined); // open the folder
+const folderIcon = c2.getItem(5).clone();
+click(c2, 5, folderIcon, undefined); // open the folder
+inv.addItem(folderIcon.clone()); // cursor stack refunds to the bag on close
 flush();
 eq("inside folder: first child", c2.getItem(0)?.amount, 101);
 eq("inside folder: only 2 entries", c2.getItem(2), null);
 ok("back button appears inside a folder", c2.getItem(49) !== null);
 eq("folder navigation opened no trade", opened.length, 1);
 eq("session survives navigation", virtualTradeUiStats().sessions, 1);
+eq("folder icon reclaimed (not kept)", invCount("minecraft:chest"), 0);
 
 /* ------------------------------------------------------------------ */
 /* H. Trade from inside a folder uses the parent link                  */
@@ -279,10 +283,12 @@ inv.addItem(new mc.ItemStack("minecraft:arrow", 3));
 openVirtualTradeUi(player, "shop1", "");
 flush();
 const c6 = mc.__created.at(-1);
-click(c6, 53, c6.getItem(53), undefined); // take the "next page" arrow icon
-inv.addItem(new mc.ItemStack("minecraft:arrow", 1));
+click(c6, 53, c6.getItem(53), undefined); // take the "next page" nav icon
+const navIcon = c6.getItem(53).clone();
+inv.addItem(navIcon.clone()); // cursor stack returns to the bag on close
 flush();
-eq("nav icon did not delete the player's own arrows", invCount("minecraft:arrow"), 4);
+eq("nav icon did not delete the player's own arrows", invCount("minecraft:arrow"), 3);
+eq("nav icon itself reclaimed", invCount("minecraft:spectral_arrow"), 0);
 eq("nav click kept the session", virtualTradeUiStats().sessions, 1);
 ok("helper closes after nav", closeVirtualTradeUi(player) === true);
 flush();
@@ -344,5 +350,27 @@ ok("restore failure logged", logCalls.some(a => a.some(v => String(v).includes("
 eq("grid closed on restore failure", virtualTradeUiStats().sessions, 0);
 closeVirtualTradeUi(player);
 flush();
+
+/* ------------------------------------------------------------------ */
+/* P. Async close: reconcile + openTrade wait for virtualContainerClose */
+/* ------------------------------------------------------------------ */
+clearInv();
+openVirtualTradeUi(player, "shop1", "");
+flush();
+const c11 = mc.__created.at(-1);
+const openedBefore = opened.length;
+c11.close = (p) => { c11._viewers = c11._viewers.filter(x => x !== p); return 1; }; // async close: no event yet
+const sell11 = c11.getItem(0).clone();
+click(c11, 0, sell11, undefined);
+flush(); // pre-close pass runs while the taken stack is still on the cursor
+eq("async close: trade not opened before close event", opened.length, openedBefore);
+eq("async close: session waits for close event", virtualTradeUiStats().sessions, 1);
+eq("async close: item not in bag before close", invCount("minecraft:diamond"), 0);
+inv.addItem(sell11.clone()); // cursor stack refunds when the screen actually closes
+sig.close.fire({ container: c11, player, reason: "ServerClosed", items: [] });
+flush();
+eq("async close: trade opens after close event", opened.length, openedBefore + 1);
+eq("async close: taken item reclaimed after close", invCount("minecraft:diamond"), 0);
+eq("async close: session cleared", virtualTradeUiStats().sessions, 0);
 
 console.log(`PASS: ${pass} VirtualContainer beta UI assertions (incl. restricted-execution regression)`);

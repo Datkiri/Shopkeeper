@@ -36,6 +36,7 @@ const calls = {
   log: { d: (...a) => logCalls.push(a), err: (...a) => logCalls.push(a) },
   reconcileDelayTicks: 0,
   resolveDelayTicks: 0,
+  reclaimRetryTicks: [],
 };
 
 /* ------------------------------------------------------------------ */
@@ -92,22 +93,22 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   eq("container size 54", c.size, 54);
   eq("title translate + with", c.title, "§8(trang 2/5)");
   eq("arrow icon mapped", c.getItem(10)?.typeId, "minecraft:arrow");
-  eq("arrow name translated", c.getItem(10)?.nameTag, "§aQuay lại");
-  eq("arrow lore translated", c.getItem(10)?.getLore(), ["§l§6|§r§e Nhấn để quay lại"]);
+  eq("arrow name translated", c.getItem(10)?.nameTag, "§r§aQuay lại");
+  eq("arrow lore translated", c.getItem(10)?.getLore(), ["§r§l§6|§r§e Nhấn để quay lại"]);
   eq("craft icon type", c.getItem(11)?.typeId, "minecraft:crafting_table");
-  eq("craft first line becomes nameTag", c.getItem(11)?.nameTag, "§aTỉ lệ thành công: 80%");
+  eq("craft first line becomes nameTag", c.getItem(11)?.nameTag, "§r§aTỉ lệ thành công: 80%");
   eq("craft lore splits \\n and replaces %%", c.getItem(11)?.getLore(), [
-    "§l§6|§r§e Nhấn để chế tạo 1 lần",
+    "§r§l§6|§r§e Nhấn để chế tạo 1 lần",
   ]);
-  eq("plain name/lore", c.getItem(12)?.getLore(), ["Dòng 1", "Dòng 2"]);
+  eq("plain name/lore", c.getItem(12)?.getLore(), ["§rDòng 1", "§rDòng 2"]);
   eq("unknown texture path falls back to info_update2", c.getItem(13)?.typeId, "minecraft:info_update2");
   eq("custom namespace kept as typeId", c.getItem(14)?.typeId, "shopkeeper:tool");
   eq("pattern trash -> barrier", c.getItem(0)?.typeId, "minecraft:barrier");
-  eq("pattern trash label", c.getItem(0)?.nameTag, "Xoá");
+  eq("pattern trash label", c.getItem(0)?.nameTag, "§rXoá");
   eq("pattern undefined texture stays empty", c.getItem(1), null);
   eq("pattern confirm -> emerald", c.getItem(2)?.typeId, "minecraft:emerald");
   eq("pattern glass -> pane", c.getItem(8)?.typeId, "minecraft:black_stained_glass_pane");
-  eq("empty glass name hidden", c.getItem(8)?.nameTag, " ");
+  eq("empty glass name hidden", c.getItem(8)?.nameTag, "§r ");
   eq("unset slot stays empty", c.getItem(20), null);
   ok("player has one viewer", c.getViewers().includes(player));
   // close via helper
@@ -142,8 +143,8 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   flush();
   const c = mc.__created.at(-1);
   eq("81-slot form renders 54 slots", c.size, 54);
-  eq("slot 0 rendered", c.getItem(0)?.nameTag, "Đầu");
-  eq("slot 53 rendered", c.getItem(53)?.nameTag, "Cuối");
+  eq("slot 0 rendered", c.getItem(0)?.nameTag, "§rĐầu");
+  eq("slot 53 rendered", c.getItem(53)?.nameTag, "§rCuối");
   eq("slot 60 not rendered", c.getItem(60), null);
   closeVirtualChestForm(player);
   flush();
@@ -164,13 +165,13 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   eq("display amount", c.getItem(10)?.amount, 1);
   const display = c.getItem(10).clone();
   fireChange(c, 10, display, undefined);
-  eq("no synchronous mutation in restricted callback", c.getItem(10)?.nameTag, "§bKim cương");
+  eq("no synchronous mutation in restricted callback", c.getItem(10)?.nameTag, "§r§bKim cương");
   inv.addItem(display.clone()); // cursor stack returns to the bag after close
   flush();
   const res = await p;
   eq("take resolves selection", res, { canceled: false, selection: 10, inventorySlot: null });
   eq("taken diamond reclaimed, own 3 untouched", invCount("minecraft:diamond"), 3);
-  eq("slot restored", c.getItem(10)?.nameTag, "§bKim cương");
+  eq("slot restored", c.getItem(10)?.nameTag, "§r§bKim cương");
   eq("slot restored amount", c.getItem(10)?.amount, 1);
   eq("container closed after click", c.getViewers().length, 0);
   eq("sessions cleaned", virtualChestFormStats().sessions, 0);
@@ -478,6 +479,35 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   eq("stale event leaves bag untouched", invCount("minecraft:diamond"), 2);
   eq("no session leak at the end", virtualChestFormStats().sessions, 0);
   eq("stats busy drained", virtualChestFormStats().busy, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* M. Async close: reconcile + resolve wait for virtualContainerClose  */
+/* ------------------------------------------------------------------ */
+{
+  clearInv();
+  const form = new ChestFormData("54").title("AsyncClose");
+  form.button(10, "X", undefined, "minecraft:diamond", 1);
+  const p = form.show(player);
+  flush();
+  const c = mc.__created.at(-1);
+  c.close = (pl) => { c._viewers = c._viewers.filter(x => x !== pl); return 1; }; // async close: event later
+  const display = c.getItem(10).clone();
+  let settled = null;
+  p.then((r) => { settled = r; }, (e) => { settled = e; });
+  fireChange(c, 10, display, undefined);
+  inv.addItem(display.clone()); // cursor stack refunds before the close event arrives
+  flush();
+  await Promise.resolve();
+  ok("async close: show() not resolved before close event", settled === null);
+  eq("async close: session still pending", virtualChestFormStats().sessions, 1);
+  eq("async close: reclaim waits for close event", invCount("minecraft:diamond"), 1);
+  sig.close.fire({ container: c, player, reason: "ServerClosed", items: [] });
+  flush();
+  const res = await p;
+  eq("async close: resolves selection after close event", res.selection, 10);
+  eq("async close: taken item reclaimed after close", invCount("minecraft:diamond"), 0);
+  eq("async close: session cleaned", virtualChestFormStats().sessions, 0);
 }
 
 console.log(`PASS: ${pass} VirtualContainer ChestFormData assertions (render + click + anti-dupe + restricted-execution)`);

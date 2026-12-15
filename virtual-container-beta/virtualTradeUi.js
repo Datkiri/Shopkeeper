@@ -42,6 +42,7 @@
  */
 
 import * as mc from "@minecraft/server";
+import { LANG_VI, LANG_EN } from "./virtualChestFormLang.js";
 
 const GRID_SIZE = 54;              // VirtualContainer hard limit is 54 slots.
 const ITEMS_PER_PAGE = 45;         // Reserve the last row for nav/footer.
@@ -52,9 +53,11 @@ const MAX_TITLE_BYTES = 256;       // create() caps the title by UTF-8 bytes
 const DROP_SWEEP_RADIUS = 6;       // blocks; the screen blocks movement anyway
 
 const DEFAULT_RECONCILE_DELAY = 1; // ticks — let the cursor stack land first
-const DEFAULT_TRADE_OPEN_DELAY = 4; // ticks — let the container screen close
+const DEFAULT_TRADE_OPEN_DELAY = 4; // ticks after the close event before the trade form opens
+const DEFAULT_RECLAIM_RETRY_TICKS = [5, 15, 25]; // extra reclaim passes (cursor refund can lag)
+const DEFAULT_CLOSE_TIMEOUT_TICKS = 40; // fallback when virtualContainerClose never arrives
 
-/** @type {null|{loadRoot:Function,getNode:Function,getSellItem:Function,openTrade:Function,log?:object,reconcileDelayTicks?:number,tradeOpenDelayTicks?:number}} */
+/** @type {null|{loadRoot:Function,getNode:Function,getSellItem:Function,openTrade:Function,log?:object,reconcileDelayTicks?:number,tradeOpenDelayTicks?:number,reclaimRetryTicks?:number[],closeEventTimeoutTicks?:number}} */
 let deps = null;
 let wired = false;
 let initQueued = false;
@@ -67,6 +70,10 @@ let initQueued = false;
  *   nav: Map<number, "prev"|"next"|"back">,
  *   busy: number,
  *   closing: boolean,
+ *   state: "open"|"closing"|"closed",
+ *   clickFinalized: boolean,
+ *   reclaimGroups: Array<{key:string, desc:object, amount:number, remaining:number, baseline:number|null}>,
+ *   trade: null|{rootName:string, node:object, parent:string},
  * }
  */
 const sessions = new Map();
@@ -83,9 +90,77 @@ function msg(player, text) {
   try { player.sendMessage(text); } catch (_) {}
 }
 
+/* ------------------------------------------------------------------ */
+/* Localisation (bundled vi/en table, same source as virtualChestForm) */
+/* ------------------------------------------------------------------ */
+
+function langPackFor(player) {
+  let loc = "";
+  try { loc = String(player?.locale ?? ""); } catch (_) {}
+  const lower = loc.toLowerCase();
+  if (lower.startsWith("vi")) return { primary: LANG_VI, secondary: LANG_EN };
+  if (lower) return { primary: LANG_EN, secondary: LANG_VI };
+  return { primary: LANG_VI, secondary: LANG_EN };
+}
+
+function lookupLang(lang, key) {
+  if (lang?.primary && Object.prototype.hasOwnProperty.call(lang.primary, key)) return lang.primary[key];
+  if (lang?.secondary && Object.prototype.hasOwnProperty.call(lang.secondary, key)) return lang.secondary[key];
+  return null;
+}
+
+function formatTemplate(tpl, args) {
+  let out = String(tpl).replace(/%%/g, "\u0000");
+  let i = 0;
+  out = out.replace(/%s/g, () => (i < args.length ? String(args[i++]) : ""));
+  out = out.replace(/\\\\/g, "\u0001").replace(/\\n/g, "\n").replace(/\u0001/g, "\\");
+  return out.replace(/\u0000/g, "%");
+}
+
+function t(player, key, args) {
+  const template = lookupLang(langPackFor(player), key);
+  if (template == null) return key;
+  return formatTemplate(template, args || []);
+}
+
+/** Prefix `§r` so custom item names / lore lines are not rendered italic. */
+function resetFormatting(line) {
+  const s = String(line ?? "");
+  return s.startsWith("§r") ? s : "§r" + s;
+}
+
+function decorateDisplay(stack) {
+  if (!stack) return stack;
+  try {
+    const nt = stack.nameTag;
+    if (typeof nt === "string" && nt.length > 0) stack.nameTag = resetFormatting(nt);
+  } catch (_) {}
+  try {
+    const lore = stack.getLore?.();
+    if (Array.isArray(lore) && lore.length) stack.setLore(lore.map(resetFormatting));
+  } catch (_) {}
+  return stack;
+}
+
+const OPEN_REASON_KEYS = {
+  ContainerScreenOpen: "shopkeeper.beta.reason.container_open",
+  PlayerDead: "shopkeeper.beta.reason.dead",
+  PlayerNotReady: "shopkeeper.beta.reason.not_ready",
+  PlayerSleeping: "shopkeeper.beta.reason.sleeping",
+  PlayerSpectating: "shopkeeper.beta.reason.spectating",
+  PreviousScreenClosing: "shopkeeper.beta.reason.previous_closing",
+  UserBusy: "shopkeeper.beta.reason.user_busy",
+};
+
 function delayTicks(key, fallback) {
   const v = deps?.[key];
   return Number.isFinite(v) && v >= 0 ? v : fallback;
+}
+
+function delayList(key, fallback) {
+  const v = deps?.[key];
+  if (Array.isArray(v)) return v.filter(n => Number.isFinite(n) && n >= 0);
+  return fallback;
 }
 
 const RESTRICTED_RE = /restricted.execution|read.?only|permission|not permitted|privilege/i;
@@ -188,28 +263,46 @@ function keyOf(desc) {
   return `${desc.typeId}|${desc.nameTag}|${desc.damage}|${desc.loreKey}`;
 }
 
+function sameKey(a, b) {
+  if (!a || !b) return false;
+  return a.typeId === b.typeId && a.nameTag === b.nameTag && a.damage === b.damage && a.loreKey === b.loreKey;
+}
+
 function sameStack(a, b) {
   if (!a || !b) return false;
   return a.amount === b.amount && keyOf(a) === keyOf(b);
+}
+
+function cloneEventStack(stack) {
+  if (!stack) return null;
+  try { return stack.clone ? stack.clone() : stack; } catch (_) {
+    try {
+      const s = new mc.ItemStack(stack.typeId, Math.max(1, Number(stack.amount ?? 1) || 1));
+      if (stack.nameTag) s.nameTag = stack.nameTag;
+      const lore = stack.getLore?.();
+      if (lore && lore.length) s.setLore(lore);
+      return s;
+    } catch (_2) { return null; }
+  }
 }
 
 /* ------------------------------------------------------------------ */
 /* Display items                                                       */
 /* ------------------------------------------------------------------ */
 
-function navLabel(kind) {
-  if (kind === "prev") return "§e« Trang trước";
-  if (kind === "next") return "§eTrang sau »";
-  return "§e« Quay lại";
+function navLabel(kind, player) {
+  if (kind === "prev") return t(player, "shopkeeper.beta.trade.nav.prev");
+  if (kind === "next") return t(player, "shopkeeper.beta.trade.nav.next");
+  return t(player, "shopkeeper.beta.trade.nav.back");
 }
 
-function navItem(kind) {
+function navItem(kind, player) {
   try {
     const icon = kind === "prev" ? "minecraft:arrow"
       : kind === "next" ? "minecraft:spectral_arrow"
         : "minecraft:oak_door";
     const it = new mc.ItemStack(icon, 1);
-    it.nameTag = navLabel(kind);
+    it.nameTag = resetFormatting(navLabel(kind, player));
     return it;
   } catch (_) {
     return undefined;
@@ -217,12 +310,15 @@ function navItem(kind) {
 }
 
 /** Folders render as a chest/ender chest button, matching the Chest UI icons. */
-function folderItem(node) {
+function folderItem(node, player) {
   try {
     const it = new mc.ItemStack(node?.type === "folderSet" ? "minecraft:ender_chest" : "minecraft:chest", 1);
-    it.nameTag = String(node?.display_name ?? node?.namespace ?? "Folder");
+    const fallback = t(player, "shopkeeper.beta.trade.folder.default");
+    it.nameTag = resetFormatting(String(node?.display_name ?? node?.namespace ?? fallback));
     if (typeof node?.sub_name === "string" && node.sub_name.trim().length > 0) {
-      try { it.setLore(node.sub_name.split("\n").map(s => s.trim()).filter(Boolean)); } catch (_) {}
+      try {
+        it.setLore(node.sub_name.split("\n").map(s => s.trim()).filter(Boolean).map(resetFormatting));
+      } catch (_) {}
     }
     return it;
   } catch (_) {
@@ -232,11 +328,12 @@ function folderItem(node) {
 
 function displayItemFor(session, player, entry) {
   if (!entry) return undefined;
-  if (entry.node?.type !== "item") return folderItem(entry.node);
+  if (entry.node?.type !== "item") return folderItem(entry.node, player);
   try {
     const item = deps.getSellItem(player, session.rootName, entry.node);
     if (!item) return undefined;
-    return item.clone ? item.clone() : item;
+    const copy = item.clone ? item.clone() : item;
+    return decorateDisplay(copy);
   } catch (e) {
     log("read sell item failed", { error: errText(e) });
     return undefined;
@@ -245,16 +342,9 @@ function displayItemFor(session, player, entry) {
 
 function notifyOpenError(player, e) {
   const hint = isRestrictedError(e)
-    ? "Quyền bị hạn chế (restricted-execution). Vui lòng thử lại sau một tick."
-    : ({
-        ContainerScreenOpen: "bạn đang mở một container khác",
-        PlayerDead: "bạn đang chết",
-        PlayerNotReady: "chưa sẵn sàng, thử lại sau",
-        PlayerSleeping: "đang ngủ",
-        PlayerSpectating: "đang xem spectator",
-        PreviousScreenClosing: "màn hình trước đang đóng, thử lại sau",
-      }[e?.reason] || errText(e));
-  msg(player, "§c[Shopkeeper Beta] Không mở được bảng: " + hint + ".");
+    ? t(player, "shopkeeper.beta.reason.restricted")
+    : (OPEN_REASON_KEYS[e?.reason] ? t(player, OPEN_REASON_KEYS[e.reason]) : errText(e));
+  msg(player, t(player, "shopkeeper.beta.trade.open.failed", [hint]));
 }
 
 /* ------------------------------------------------------------------ */
@@ -320,19 +410,19 @@ function renderSlots(session, player) {
       }
     });
     if (session.page > 0) {
-      try { c.setItem(NAV_PREV, navItem("prev")); session.nav.set(NAV_PREV, "prev"); }
+      try { c.setItem(NAV_PREV, navItem("prev", player)); session.nav.set(NAV_PREV, "prev"); }
       catch (e) { log("set prev nav failed", { restricted: isRestrictedError(e), error: errText(e) }); }
     }
     if (start + ITEMS_PER_PAGE < session.entries.length) {
-      try { c.setItem(NAV_NEXT, navItem("next")); session.nav.set(NAV_NEXT, "next"); }
+      try { c.setItem(NAV_NEXT, navItem("next", player)); session.nav.set(NAV_NEXT, "next"); }
       catch (e) { log("set next nav failed", { restricted: isRestrictedError(e), error: errText(e) }); }
     }
     if (session.link) {
-      try { c.setItem(NAV_BACK, navItem("back")); session.nav.set(NAV_BACK, "back"); }
+      try { c.setItem(NAV_BACK, navItem("back", player)); session.nav.set(NAV_BACK, "back"); }
       catch (e) { log("set back nav failed", { restricted: isRestrictedError(e), error: errText(e) }); }
     }
   }, (e) => {
-    msg(player, "§c[Shopkeeper Beta] Không vẽ được bảng (quyền/lưu). Thử mở lại.");
+    msg(player, t(player, "shopkeeper.beta.trade.render.failed"));
   });
 }
 
@@ -397,18 +487,20 @@ export function isVirtualTradeUiAvailable() {
 export function openVirtualTradeUi(player, rootName, link = "") {
   const mgr = mc.world?.virtualContainerManager;
   if (!mgr || typeof mgr.create !== "function") {
-    msg(player, "§c[Shopkeeper] Beta UI cần Bedrock 1.26.70 preview + Beta APIs.");
+    msg(player, t(player, "shopkeeper.beta.trade.api.unavailable"));
     return false;
   }
   if (!wired) {
-    msg(player, "§c[Shopkeeper] Beta UI chưa khởi tạo (initVirtualTradeUi).");
+    msg(player, t(player, "shopkeeper.beta.trade.not_initialized"));
     return false;
   }
 
   const prev = sessions.get(player.id);
   if (prev) {
     prev.closing = true;
+    prev.state = "closing";
     sessions.delete(player.id);
+    scheduleReconcilePasses(prev, []);
     deferVc(prev, "close-prev", () => prev.container?.close(player));
   }
 
@@ -419,13 +511,15 @@ export function openVirtualTradeUi(player, rootName, link = "") {
     entries = collectEntries(root, link);
   } catch (e) {
     log("collect entries failed", { error: errText(e) });
-    msg(player, "§c[Shopkeeper] Không đọc được cửa hàng.");
+    msg(player, t(player, "shopkeeper.beta.trade.shop.unreadable"));
     return false;
   }
 
   const session = {
-    container: null, rootName, link, page: 0, entries,
+    player, container: null, rootName, link, page: 0, entries,
     slotEntries: new Map(), nav: new Map(), busy: 0, closing: false,
+    state: "pending", clickFinalized: false,
+    reclaimGroups: [], trade: null,
   };
   sessions.set(player.id, session);
 
@@ -442,13 +536,16 @@ export function openVirtualTradeUi(player, rootName, link = "") {
   // open() is no-restricted-execution -> defer. Runs after create + render
   // because system.run callbacks execute in registration order.
   deferVc(session, "open", () => {
-    if (!session.closing && session.container) session.container.open(player);
+    if (!session.closing && session.container) {
+      session.container.open(player);
+      session.state = "open";
+    }
   }, (e) => {
     sessions.delete(player.id);
     notifyOpenError(player, e);
   });
 
-  msg(player, "§7[Shopkeeper Beta] Bấm vào vật phẩm để mở giao dịch. Đây là UI thử nghiệm.");
+  msg(player, t(player, "shopkeeper.beta.trade.hint"));
   return true;
 }
 
@@ -582,31 +679,135 @@ function returnToPlayer(player, stack) {
   catch (e) { log("spawn returned stack failed", { error: errText(e) }); }
 }
 
-function reconcile(player, taken, placed, baseline) {
-  if (!player) return;
-  // `isValid` is a property in 2.x but a method in the sandbox mock.
+function readBagCount(player, typeId) {
   try {
-    if (typeof player.isValid === "function" ? !player.isValid() : player.isValid === false) return;
-  } catch (_) { return; }
-  // Return placed FIRST so an icon moved between two slots (restored with a
-  // fresh clone) is back in the bag when the baseline-guarded reclaim runs —
-  // otherwise moving icons around would mint a free copy of the item.
-  if (placed) {
-    try { returnToPlayer(player, placed); } catch (e) { log("return placed failed", { error: errText(e) }); }
+    const bag = player.getComponent?.("minecraft:inventory")?.container;
+    if (!bag) return null;
+    return countTypeId(bag, typeId);
+  } catch (_) { return null; }
+}
+
+function isPlayerGone(player) {
+  try {
+    if (typeof player.isValid === "function") return !player.isValid();
+    if (player.isValid === false) return true;
+  } catch (_) { return true; }
+  return false;
+}
+
+/** Register a taken display stack in the session's reclaim queue. */
+function addReclaimGroup(session, desc, baseline) {
+  if (!desc || desc.amount <= 0) return null;
+  const k = keyOf(desc);
+  let g = session.reclaimGroups.find(x => x.key === k);
+  if (!g) {
+    g = {
+      key: k,
+      desc: { ...desc, amount: 1 },
+      amount: desc.amount,
+      remaining: desc.amount,
+      baseline: baseline ?? null,
+    };
+    session.reclaimGroups.push(g);
+  } else {
+    g.amount += desc.amount;
+    g.remaining += desc.amount;
+    if (baseline != null && (g.baseline == null || baseline < g.baseline)) g.baseline = baseline;
   }
-  if (taken) {
+  return g;
+}
+
+function reclaimGroups(player, groups) {
+  if (!player || isPlayerGone(player)) return;
+  for (const g of groups || []) {
+    if (g.remaining <= 0) continue;
     try {
-      let left = reclaimFromPlayer(player, taken, baseline);
-      if (left > 0) left = sweepDroppedItems(player, taken, left);
-      if (left > 0) {
-        log("reclaim incomplete", { player: player.name, typeId: taken.typeId, amount: left });
-      } else {
-        log("reclaimed taken item", { player: player.name, typeId: taken.typeId, amount: taken.amount });
+      if (g.baseline == null) {
+        const n = readBagCount(player, g.desc.typeId);
+        g.baseline = n == null ? 0 : n;
       }
+      const want = { ...g.desc, amount: g.remaining };
+      let left = reclaimFromPlayer(player, want, g.baseline);
+      if (left > 0) left = sweepDroppedItems(player, want, left);
+      if (left > 0) log("reclaim incomplete", { player: player.name, typeId: g.desc.typeId, amount: left });
+      else log("reclaimed taken item", { player: player.name, typeId: g.desc.typeId, amount: g.amount });
+      g.remaining = left;
     } catch (e) {
       log("reclaim failed", { error: errText(e) });
     }
   }
+}
+
+/**
+ * Anti-dupe reconciliation for the trade grid.
+ *  - returns placed stacks FIRST so an icon moved between two slots (restored
+ *    with a fresh clone) can never mint a free copy of the displayed item;
+ *  - reclaims every taken display stack (baseline-guarded, exact key first,
+ *    typeId fallback capped by the gained delta);
+ *  - retries later because the cursor stack refund only lands when the screen
+ *    actually closes (virtualContainerClose), and a full inventory drops it.
+ */
+function scheduleReconcilePasses(session, placedList) {
+  if (!session || !session.player) return;
+  const player = session.player;
+  const placed = placedList ? placedList.slice() : [];
+  const groups = session.reclaimGroups;
+  const hasTaken = groups.some(g => g.remaining > 0);
+  const hasPlaced = placed.length > 0;
+  if (!hasTaken && !hasPlaced) return;
+  const firstDelay = delayTicks("reconcileDelayTicks", DEFAULT_RECONCILE_DELAY);
+  const pass = () => {
+    for (const stack of placed.splice(0)) {
+      try { returnToPlayer(player, stack); } catch (e) { log("return placed failed", { error: errText(e) }); }
+    }
+    reclaimGroups(player, groups);
+  };
+  try { mc.system.runTimeout(pass, firstDelay); }
+  catch (e) { log("schedule reconcile failed", { error: errText(e) }); }
+  if (!hasTaken) return;
+  for (const extra of delayList("reclaimRetryTicks", DEFAULT_RECLAIM_RETRY_TICKS)) {
+    try { mc.system.runTimeout(() => reclaimGroups(player, groups), firstDelay + extra); }
+    catch (e) { log("schedule reclaim retry failed", { error: errText(e) }); }
+  }
+}
+
+/** Finalize a trade click after the container screen has actually closed. */
+function finishTradeClick(session) {
+  if (!session || session.clickFinalized) return;
+  session.clickFinalized = true;
+  session.closing = true;
+  session.state = "closed";
+  if (sessions.get(session.player.id) === session) sessions.delete(session.player.id);
+  const player = session.player;
+  const trade = session.trade;
+  const run = () => {
+    scheduleReconcilePasses(session, []);
+    if (!trade) return;
+    try {
+      mc.system.runTimeout(() => {
+        try { deps.openTrade(player, trade.rootName, trade.node, trade.parent); }
+        catch (e) {
+          log("openTrade failed", { error: errText(e) });
+          msg(player, t(player, "shopkeeper.beta.trade.open.failed.from_grid"));
+        }
+      }, delayTicks("tradeOpenDelayTicks", DEFAULT_TRADE_OPEN_DELAY));
+    } catch (e) {
+      log("schedule openTrade failed", { error: errText(e) });
+    }
+  };
+  try { mc.system.run(run); }
+  catch (e) { log("schedule finish trade failed", { error: errText(e) }); run(); }
+}
+
+/** Fallback when virtualContainerClose never arrives (screen was never shown). */
+function scheduleCloseFallback(session) {
+  try {
+    mc.system.runTimeout(() => {
+      if (session.clickFinalized || session.state !== "closing") return;
+      log("close event timeout; finalizing trade click", { player: session.player?.name });
+      finishTradeClick(session);
+    }, delayTicks("closeEventTimeoutTicks", DEFAULT_CLOSE_TIMEOUT_TICKS));
+  } catch (e) { log("schedule close fallback failed", { error: errText(e) }); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -621,6 +822,7 @@ function handleItemChange(ev) {
     if (!container || !player?.id) return;
     const session = sessions.get(player.id);
     if (!session || session.container !== container || session.busy > 0 || session.closing) return;
+    if (session.state !== "open") return;
 
     const slot = ev.slot;
     const navKind = session.nav.get(slot);
@@ -631,41 +833,49 @@ function handleItemChange(ev) {
     // Event stacks are cloned NOW: the after-event payload may dangle next tick.
     const beforeDesc = ev.beforeItemStack && (ev.beforeItemStack.amount ?? 0) > 0
       ? describeStack(ev.beforeItemStack) : null;
+    const afterDesc = ev.itemStack && (ev.itemStack.amount ?? 0) > 0
+      ? describeStack(ev.itemStack) : null;
+
+    let taken = null;
     let placed = null;
-    if (ev.itemStack && (ev.itemStack.amount ?? 0) > 0) {
-      try { placed = ev.itemStack.clone ? ev.itemStack.clone() : ev.itemStack; } catch (_) { placed = null; }
-    }
-    // Baseline must be read NOW, before the deferred transfer lands.
-    let baseline = 0;
     if (beforeDesc) {
-      try {
-        const bag = player.getComponent?.("minecraft:inventory")?.container;
-        if (bag) baseline = countTypeId(bag, beforeDesc.typeId);
-      } catch (_) {}
+      if (!afterDesc) {
+        taken = beforeDesc;
+      } else if (sameKey(beforeDesc, afterDesc)) {
+        if (afterDesc.amount < beforeDesc.amount) {
+          taken = { ...beforeDesc, amount: beforeDesc.amount - afterDesc.amount };
+        } else if (afterDesc.amount > beforeDesc.amount) {
+          placed = cloneEventStack(ev.itemStack);
+          if (placed) {
+            try { placed.amount = afterDesc.amount - beforeDesc.amount; }
+            catch (_) { placed = null; }
+          }
+        }
+      } else {
+        // Different item in the slot now: the display stack was swapped out.
+        taken = beforeDesc;
+        placed = cloneEventStack(ev.itemStack);
+      }
+    } else if (afterDesc) {
+      placed = cloneEventStack(ev.itemStack);
     }
+    if (!taken && !placed) return;
+
+    // Baseline must be read NOW, before the deferred transfer lands.
+    const baseline = taken ? readBagCount(player, taken.typeId) : null;
 
     // setItem is no-restricted-execution -> defer the whole reaction.
     deferVc(session, "restore+dispatch", () => {
       if (session.closing) return;
 
       // 1. Restore the exact display item so the grid never looks modified.
-      const restored = navKind ? navItem(navKind) : displayItemFor(session, player, entry);
+      const restored = navKind ? navItem(navKind, player) : displayItemFor(session, player, entry);
       container.setItem(slot, restored);
 
-      // 2. Undo the actual transfer. Nav/folder icons are ours and harmless
-      //    to take; only real trade slots get reclaimed.
-      const tradeSlot = !navKind && entry?.node?.type === "item";
-      const taken = tradeSlot ? beforeDesc : null;
-      if (taken || placed) {
-        const unchanged = taken && placed && sameStack(taken, describeStack(placed));
-        if (!unchanged) {
-          const placedStack = placed;
-          mc.system.runTimeout(
-            () => reconcile(player, taken, placedStack, baseline),
-            delayTicks("reconcileDelayTicks", DEFAULT_RECONCILE_DELAY),
-          );
-        }
-      }
+      // 2. Queue the anti-dupe reclaim for EVERY button (nav arrows, folder
+      //    icons and trade slots alike — none of them may be kept).
+      if (taken) addReclaimGroup(session, taken, baseline);
+      scheduleReconcilePasses(session, placed ? [placed] : []);
 
       // 3. Turn the click into navigation / a trade.
       if (navKind) {
@@ -696,29 +906,34 @@ function handleItemChange(ev) {
 
       const parent = session.link;
       const rootName = session.rootName;
-      // The form cannot open while the container screen is up. close() is a
-      // mutator too, and lands on a later tick, so openTrade is deferred.
-      sessions.delete(player.id);
-      deferVc(session, "close-for-trade", () => container.close(player));
+      // The form cannot open while the container screen is up. close() is
+      // asynchronous: wait for virtualContainerClose (cursor stack refunded)
+      // before reconciling and opening the trade.
+      session.state = "closing";
+      session.closing = true;
+      session.trade = { rootName, node, parent };
+      let closeRequested = false;
       try {
-        mc.system.runTimeout(() => {
-          try { deps.openTrade(player, rootName, node, parent); }
-          catch (e) {
-            log("openTrade failed", { error: errText(e) });
-            msg(player, "§c[Shopkeeper] Không mở được giao dịch từ bảng beta.");
-          }
-        }, delayTicks("tradeOpenDelayTicks", DEFAULT_TRADE_OPEN_DELAY));
+        container.close(player);
+        closeRequested = true;
       } catch (e) {
-        log("schedule openTrade failed", { error: errText(e) });
+        log("close for trade failed", { restricted: isRestrictedError(e), error: errText(e) });
       }
+      if (!closeRequested) finishTradeClick(session);
+      else if (!session.clickFinalized) scheduleCloseFallback(session);
     }, (e) => {
       // Never leave a silently-taken slot: close the grid so the player must
       // reopen, and tell them why. This is the anti-dupe safety net.
       log("restore failed; closing grid", { restricted: isRestrictedError(e), error: errText(e) });
+      session.closing = true;
+      session.state = "closing";
+      if (sessions.get(player.id) === session) sessions.delete(player.id);
+      if (taken) addReclaimGroup(session, taken, baseline);
+      scheduleReconcilePasses(session, placed ? [placed] : []);
       deferVc(session, "close-after-restore-fail", () => container.close(player));
       msg(player, isRestrictedError(e)
-        ? "§c[Shopkeeper Beta] Lỗi quyền khi khôi phục ô. Bảng sẽ đóng — hãy mở lại."
-        : "§c[Shopkeeper Beta] Không khôi phục được ô. Bảng sẽ đóng — hãy mở lại.");
+        ? t(player, "shopkeeper.beta.trade.restore.restricted")
+        : t(player, "shopkeeper.beta.trade.restore.failed"));
     });
   } catch (e) {
     log("itemChange handler failed", { restricted: isRestrictedError(e), error: errText(e) });
@@ -742,12 +957,25 @@ function navigateTo(session, player, link) {
 function handleClose(ev) {
   try {
     const player = ev.player;
-    if (!player) return;
+    if (!player?.id) return;
     const session = sessions.get(player.id);
     if (!session || session.container !== ev.container) return;
     session.closing = true;
-    sessions.delete(player.id);
+    if (session.state === "closing" && session.trade) {
+      // Our close() request completed and the cursor stack refund has landed:
+      // reconcile now, then open the trade form.
+      finishTradeClick(session);
+      return;
+    }
+    session.state = "closed";
+    if (sessions.get(player.id) === session) sessions.delete(player.id);
     if (ev.reason === "UserBusy") log("screen not shown (UserBusy)", { player: player.name });
+    // Player closed the screen themselves: any button icon picked up earlier
+    // is refunded on close, so run the reclaim passes now.
+    if (session.reclaimGroups.length) {
+      const run = () => scheduleReconcilePasses(session, []);
+      try { mc.system.run(run); } catch (e) { log("schedule close reconcile failed", { error: errText(e) }); run(); }
+    }
   } catch (e) {
     log("close handler failed", { error: errText(e) });
   }
@@ -757,7 +985,12 @@ function handlePlayerLeave(ev) {
   try {
     const id = ev?.playerId ?? ev?.player?.id;
     if (!id) return;
-    if (sessions.delete(id)) log("session dropped on playerLeave", { id });
+    const session = sessions.get(id);
+    if (!session) return;
+    session.closing = true;
+    session.state = "closed";
+    sessions.delete(id);
+    log("session dropped on playerLeave", { id });
   } catch (e) {
     log("playerLeave handler failed", { error: errText(e) });
   }
@@ -768,7 +1001,10 @@ export function closeVirtualTradeUi(player) {
   const s = sessions.get(player.id);
   if (!s) return false;
   s.closing = true;
+  s.state = "closing";
+  s.clickFinalized = true;
   sessions.delete(player.id);
+  if (s.reclaimGroups.length) scheduleReconcilePasses(s, []);
   deferVc(s, "close", () => s.container?.close(player));
   return true;
 }

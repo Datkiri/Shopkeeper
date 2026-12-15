@@ -45,10 +45,12 @@ import { LANG_VI, LANG_EN } from "./virtualChestFormLang.js";
 
 const MAX_SLOTS = 54;                 // VirtualContainer hard limit
 const MAX_TITLE_BYTES = 256;          // create() caps the title by UTF-8 bytes
-const DEFAULT_TITLE = "Shopkeeper";
+const DEFAULT_TITLE_KEY = "shopkeeper.beta.form.title";
 const DROP_SWEEP_RADIUS = 6;          // blocks
-const DEFAULT_RECONCILE_DELAY = 1;    // ticks after close
+const DEFAULT_RECONCILE_DELAY = 1;    // ticks after the close event
 const DEFAULT_RESOLVE_DELAY = 4;      // ticks before caller opens the next UI
+const DEFAULT_RECLAIM_RETRY_TICKS = [5, 15]; // extra reclaim passes after close
+const DEFAULT_CLOSE_TIMEOUT_TICKS = 40;      // fallback if close event never arrives
 const MAX_LORE_LINES = 30;
 
 /** Same size table as extensions/constants.js CHEST_UI_SIZES (kept local so
@@ -90,7 +92,7 @@ const UI_BASENAME_MAP = (() => {
   return out;
 })();
 
-/** @type {{log:any,reconcileDelayTicks?:number,resolveDelayTicks?:number}} */
+/** @type {{log:any,reconcileDelayTicks?:number,resolveDelayTicks?:number,reclaimRetryTicks?:number[],closeEventTimeoutTicks?:number}} */
 let deps = { log: null };
 let wired = false;
 let initQueued = false;
@@ -130,9 +132,38 @@ function msg(player, text) {
   try { player.sendMessage(text); } catch (_) {}
 }
 
+/** Localised string for a lang key (bundled vi/en table). */
+function t(player, key, args) {
+  const template = lookupLang(langPackFor(player), key);
+  if (template == null) return key;
+  return formatTemplate(template, args || []);
+}
+
+/** Prefix `§r` so custom item names / lore lines are not rendered italic. */
+function resetFormatting(line) {
+  const s = String(line ?? "");
+  return s.startsWith("§r") ? s : "§r" + s;
+}
+
+const OPEN_REASON_KEYS = {
+  ContainerScreenOpen: "shopkeeper.beta.reason.container_open",
+  PlayerDead: "shopkeeper.beta.reason.dead",
+  PlayerNotReady: "shopkeeper.beta.reason.not_ready",
+  PlayerSleeping: "shopkeeper.beta.reason.sleeping",
+  PlayerSpectating: "shopkeeper.beta.reason.spectating",
+  PreviousScreenClosing: "shopkeeper.beta.reason.previous_closing",
+  UserBusy: "shopkeeper.beta.reason.user_busy",
+};
+
 function delayTicks(key, fallback) {
   const v = deps?.[key];
   return Number.isFinite(v) && v >= 0 ? v : fallback;
+}
+
+function delayList(key, fallback) {
+  const v = deps?.[key];
+  if (Array.isArray(v)) return v.filter(n => Number.isFinite(n) && n >= 0);
+  return fallback;
 }
 
 const RESTRICTED_RE = /restricted.execution|read.?only|permission|not permitted|privilege/i;
@@ -183,7 +214,7 @@ function utf8Length(str) {
 }
 
 function truncateTitle(s) {
-  const str = String(s ?? DEFAULT_TITLE);
+  const str = String(s ?? "Shopkeeper");
   if (utf8Length(str) <= MAX_TITLE_BYTES) return str;
   const budget = MAX_TITLE_BYTES - 3;
   let out = "";
@@ -312,6 +343,10 @@ function buildItemStack(def, lang) {
   let lore = [...nameParts, ...(descText ? descText.split("\n") : [])];
   while (lore.length && lore[lore.length - 1].trim() === "") lore.pop();
   if (!hasVisibleText(nameLine)) nameLine = " ";
+  // Custom item names / lore render italic unless a formatting reset is
+  // present; prefix every line with §r (Chest UI parity).
+  nameLine = resetFormatting(nameLine);
+  lore = lore.map(resetFormatting);
 
   try { stack.nameTag = nameLine; } catch (e) { log("set nameTag failed", { typeId, error: errText(e) }); }
   if (lore.length) {
@@ -395,6 +430,45 @@ function countTypeId(inv, typeId) {
     if (it && String(it.typeId) === typeId) n += Number(it.amount ?? 1) || 1;
   }
   return n;
+}
+
+function readBagCount(player, typeId) {
+  try {
+    const bag = player.getComponent?.("minecraft:inventory")?.container;
+    if (!bag) return null;
+    return countTypeId(bag, typeId);
+  } catch (_) { return null; }
+}
+
+function aggregateEvents(events) {
+  const takenGroups = [];
+  const byKey = new Map();
+  const placedList = [];
+  for (const e of events) {
+    if (e.taken) {
+      const k = keyOf(e.taken);
+      const cur = byKey.get(k);
+      if (cur) {
+        cur.amount += e.taken.amount;
+        if (e.baseline != null && (cur.baseline == null || e.baseline < cur.baseline)) cur.baseline = e.baseline;
+      } else {
+        const group = { desc: e.taken, amount: e.taken.amount, baseline: e.baseline };
+        byKey.set(k, group);
+        takenGroups.push(group);
+      }
+    }
+    if (e.placed) placedList.push(e.placed);
+  }
+  return { takenGroups, placedList };
+}
+
+function ensureBaselines(player, takenGroups) {
+  for (const g of takenGroups) {
+    if (g.baseline == null) {
+      const now = readBagCount(player, g.desc.typeId);
+      g.baseline = now == null ? 0 : now;
+    }
+  }
 }
 
 function reclaimFromPlayer(player, desc, baseline, totalAmount) {
@@ -505,6 +579,18 @@ function isPlayerGone(player) {
   return false;
 }
 
+function reclaimTaken(player, takenGroups) {
+  if (!player || isPlayerGone(player)) return;
+  for (const g of takenGroups || []) {
+    try {
+      let left = reclaimFromPlayer(player, g.desc, g.baseline, g.amount);
+      if (left > 0) left = sweepDroppedItems(player, g.desc, left);
+      if (left > 0) log("reclaim incomplete", { player: player.name, typeId: g.desc.typeId, amount: left });
+      else log("reclaimed taken item", { player: player.name, typeId: g.desc.typeId, amount: g.amount });
+    } catch (e) { logErr("reclaim failed", e, {}); }
+  }
+}
+
 function reconcileAll(player, takenGroups, placedList) {
   if (!player || isPlayerGone(player)) return;
   // Return placed stacks FIRST: a display icon moved between two slots (or
@@ -515,13 +601,31 @@ function reconcileAll(player, takenGroups, placedList) {
   for (const stack of placedList || []) {
     try { returnToPlayer(player, stack); } catch (e) { logErr("return placed failed", e, {}); }
   }
-  for (const g of takenGroups || []) {
+  reclaimTaken(player, takenGroups);
+}
+
+/**
+ * Anti-dupe reconciliation after a click.
+ *   - pass 1: return placed stacks, then reclaim taken stacks
+ *   - retry passes: reclaim only — the cursor stack refund can land a few
+ *     ticks after the close event, and a full inventory drops it on the ground.
+ * Reclaim is baseline-guarded and idempotent, so extra passes never touch
+ * pre-existing items.
+ */
+function scheduleReconcilePasses(player, takenGroups, placedList) {
+  if (!player) return;
+  const hasTaken = !!(takenGroups && takenGroups.length);
+  const hasPlaced = !!(placedList && placedList.length);
+  if (!hasTaken && !hasPlaced) return;
+  const firstDelay = delayTicks("reconcileDelayTicks", DEFAULT_RECONCILE_DELAY);
+  try {
+    mc.system.runTimeout(() => reconcileAll(player, takenGroups, placedList), firstDelay);
+  } catch (e) { logErr("schedule reconcile failed", e, {}); }
+  if (!hasTaken) return;
+  for (const extra of delayList("reclaimRetryTicks", DEFAULT_RECLAIM_RETRY_TICKS)) {
     try {
-      let left = reclaimFromPlayer(player, g.desc, g.baseline, g.amount);
-      if (left > 0) left = sweepDroppedItems(player, g.desc, left);
-      if (left > 0) log("reclaim incomplete", { player: player.name, typeId: g.desc.typeId, amount: left });
-      else log("reclaimed taken item", { player: player.name, typeId: g.desc.typeId, amount: g.amount });
-    } catch (e) { logErr("reclaim failed", e, {}); }
+      mc.system.runTimeout(() => reclaimTaken(player, takenGroups), firstDelay + extra);
+    } catch (e) { logErr("schedule reclaim retry failed", e, {}); }
   }
 }
 
@@ -547,17 +651,13 @@ function finishReject(session, error) {
 
 function notifyOpenError(player, e) {
   const hint = isRestrictedError(e)
-    ? "quyền bị hạn chế (restricted-execution), thử lại sau một tick"
-    : ({
-        ContainerScreenOpen: "bạn đang mở một container khác",
-        PlayerDead: "bạn đang chết",
-        PlayerNotReady: "chưa sẵn sàng, thử lại sau",
-        PlayerSleeping: "đang ngủ",
-        PlayerSpectating: "đang xem spectator",
-        PreviousScreenClosing: "màn hình trước đang đóng, thử lại sau",
-        UserBusy: "bạn đang bận một màn hình khác",
-      }[e?.reason] || errText(e));
-  msg(player, "§c[Shopkeeper] Không mở được bảng: " + hint + ".");
+    ? t(player, "shopkeeper.beta.reason.restricted")
+    : (OPEN_REASON_KEYS[e?.reason]
+        ? t(player, OPEN_REASON_KEYS[e.reason])
+        : (/VirtualContainer API unavailable/.test(String(e?.message || ""))
+            ? t(player, "shopkeeper.beta.reason.api_unavailable")
+            : errText(e)));
+  msg(player, t(player, "shopkeeper.beta.form.open.failed", [hint]));
 }
 
 /* ------------------------------------------------------------------ */
@@ -628,14 +728,11 @@ function handleItemChange(ev) {
 
     if (!taken && !placed) return;
 
-    // Baseline must be read NOW, before the deferred transfer lands.
-    let baseline = 0;
-    if (taken) {
-      try {
-        const bag = player.getComponent?.("minecraft:inventory")?.container;
-        if (bag) baseline = countTypeId(bag, taken.typeId);
-      } catch (_) {}
-    }
+    // Baseline must be read NOW, before the deferred transfer lands. If the
+    // read is blocked in restricted mode, it is retried in the deferred flush
+    // (still before the container closes, so the cursor stack is not in the bag).
+    let baseline = null;
+    if (taken) baseline = readBagCount(player, taken.typeId);
 
     session.pending.push({ slot, taken, placed, baseline });
     scheduleFlush(session);
@@ -665,56 +762,37 @@ function scheduleFlush(session) {
     }
 
     // 2. Aggregate what was taken / placed across all events in this batch.
-    const takenGroups = [];
-    const byKey = new Map();
-    const placedList = [];
-    for (const e of events) {
-      if (e.taken) {
-        const k = keyOf(e.taken);
-        const cur = byKey.get(k);
-        if (cur) {
-          cur.amount += e.taken.amount;
-          if (e.baseline < cur.baseline) cur.baseline = e.baseline;
-        } else {
-          const group = { desc: e.taken, amount: e.taken.amount, baseline: e.baseline };
-          byKey.set(k, group);
-          takenGroups.push(group);
-        }
-      }
-      if (e.placed) placedList.push(e.placed);
-    }
-
     const player = session.player;
-    const scheduleReconcile = () => {
-      if (!takenGroups.length && !placedList.length) return;
-      try {
-        mc.system.runTimeout(() => reconcileAll(player, takenGroups, placedList), delayTicks("reconcileDelayTicks", DEFAULT_RECONCILE_DELAY));
-      } catch (e) { logErr("schedule reconcile failed", e, {}); }
-    };
+    const { takenGroups, placedList } = aggregateEvents(events);
+    ensureBaselines(player, takenGroups);
 
     // Late event after the click was already consumed, or user closed meanwhile:
     // restore + reconcile only, never dispatch a second click.
     if (session.clicked || session.canceled || session.resolved) {
-      scheduleReconcile();
+      scheduleReconcilePasses(player, takenGroups, placedList);
       return;
     }
 
-    // 3. Consume the click: close the container, reconcile, resolve.
+    // 3. Consume the click. Do NOT resolve yet: the API closes the screen
+    //    asynchronously and raises virtualContainerClose only after the client
+    //    closed its UI and pending inventory requests finished (including the
+    //    cursor stack refund). Reconciliation + resolve run from handleClose.
     session.clicked = true;
     session.state = "closing";
-    if (sessions.get(session.id) === session) sessions.delete(session.id);
     stats.clicks++;
-    try { container.close(player); }
-    catch (e) { logErr("close after click failed", e, { restricted: isRestrictedError(e) }); }
-    scheduleReconcile();
-
-    const selection = events[0].slot;
-    const response = { canceled: false, selection, inventorySlot: null };
+    session.reconcileData = { takenGroups, placedList };
+    session.clickResponse = { canceled: false, selection: events[0].slot, inventorySlot: null };
+    let closeRequested = false;
     try {
-      mc.system.runTimeout(() => finishResolve(session, response), delayTicks("resolveDelayTicks", DEFAULT_RESOLVE_DELAY));
+      container.close(player);
+      closeRequested = true;
     } catch (e) {
-      logErr("schedule resolve failed", e, {});
-      finishResolve(session, response);
+      logErr("close after click failed", e, { restricted: isRestrictedError(e) });
+    }
+    if (!closeRequested) {
+      finishClick(session);
+    } else if (!session.clickFinalized) {
+      scheduleCloseFallback(session);
     }
   }, (e) => {
     // Safety net: a restore failed. Close the grid, reclaim whatever was taken
@@ -726,30 +804,15 @@ function scheduleFlush(session) {
     logErr("process click failed; closing grid", e, { restricted: isRestrictedError(e) });
     const player = session.player;
     msg(player, isRestrictedError(e)
-      ? "§c[Shopkeeper] Lỗi quyền khi khôi phục ô. Bảng sẽ đóng — hãy mở lại."
-      : "§c[Shopkeeper] Không khôi phục được ô. Bảng sẽ đóng — hãy mở lại.");
+      ? t(player, "shopkeeper.beta.form.restore.restricted")
+      : t(player, "shopkeeper.beta.form.restore.failed"));
     const events = batch.concat(session.pending.splice(0));
     batch = [];
-    const takenGroups = [];
-    const placedList = [];
-    const byKeyErr = new Map();
-    for (const ev of events) {
-      if (ev.taken) {
-        const k = keyOf(ev.taken);
-        const cur = byKeyErr.get(k);
-        if (cur) {
-          cur.amount += ev.taken.amount;
-          if (ev.baseline < cur.baseline) cur.baseline = ev.baseline;
-        } else {
-          const group = { desc: ev.taken, amount: ev.taken.amount, baseline: ev.baseline };
-          byKeyErr.set(k, group);
-          takenGroups.push(group);
-        }
-      }
-      if (ev.placed) placedList.push(ev.placed);
-    }
+    const { takenGroups, placedList } = aggregateEvents(events);
+    ensureBaselines(player, takenGroups);
     if (takenGroups.length || placedList.length) {
-      try { reconcileAll(player, takenGroups, placedList); } catch (e2) { logErr("fallback reconcile failed", e2, {}); }
+      try { scheduleReconcilePasses(player, takenGroups, placedList); }
+      catch (e2) { logErr("fallback reconcile failed", e2, {}); }
     }
     try { session.container?.close?.(player); } catch (_) {}
     finishResolve(session, canceledResponse());
@@ -762,12 +825,57 @@ function scheduleFlush(session) {
   }
 }
 
+/**
+ * Complete a click after the container screen actually closed. Runs in normal
+ * execution mode and schedules the anti-dupe reconciliation, then resolves the
+ * show() promise so the caller can open the next screen without hitting
+ * PreviousScreenClosing.
+ */
+function finishClick(session) {
+  if (!session || session.clickFinalized) return;
+  session.clickFinalized = true;
+  const player = session.player;
+  const data = session.reconcileData || { takenGroups: [], placedList: [] };
+  const response = session.clickResponse || canceledResponse();
+  session.state = "closed";
+  if (sessions.get(session.id) === session) sessions.delete(session.id);
+  const run = () => {
+    try { scheduleReconcilePasses(player, data.takenGroups, data.placedList); }
+    catch (e) { logErr("reconcile after close failed", e, {}); }
+    try {
+      mc.system.runTimeout(() => finishResolve(session, response), delayTicks("resolveDelayTicks", DEFAULT_RESOLVE_DELAY));
+    } catch (e) {
+      logErr("schedule resolve failed", e, {});
+      finishResolve(session, response);
+    }
+  };
+  try { mc.system.run(run); }
+  catch (e) { logErr("schedule finish click failed", e, {}); run(); }
+}
+
+/** Fallback when the close event never arrives (e.g. screen was never shown). */
+function scheduleCloseFallback(session) {
+  try {
+    mc.system.runTimeout(() => {
+      if (session.clickFinalized || !session.clicked || session.state !== "closing") return;
+      log("close event timeout; finalizing click", { player: session.player?.name });
+      finishClick(session);
+    }, delayTicks("closeEventTimeoutTicks", DEFAULT_CLOSE_TIMEOUT_TICKS));
+  } catch (e) { logErr("schedule close fallback failed", e, {}); }
+}
+
 function handleClose(ev) {
   try {
     const player = ev.player;
     if (!player?.id) return;
     const session = sessions.get(player.id);
     if (!session || session.container !== ev.container) return;
+    if (session.clicked && session.state === "closing") {
+      // Our close() request completed. Pending inventory requests are done, so
+      // the cursor stack refund has landed: reconcile + resolve now.
+      finishClick(session);
+      return;
+    }
     if (session.clicked || session.resolved) return;
     session.state = "closed";
     session.canceled = true;
@@ -788,6 +896,10 @@ function handlePlayerLeave(ev) {
     if (!id) return;
     const session = sessions.get(id);
     if (!session) return;
+    if (session.clicked && session.state === "closing") {
+      finishClick(session);
+      return;
+    }
     session.state = "closed";
     session.canceled = true;
     sessions.delete(id);
@@ -846,8 +958,12 @@ export function closeVirtualChestForm(player) {
   const s = id ? sessions.get(id) : null;
   if (!s) return false;
   s.canceled = true;
+  s.clickFinalized = true;
   s.state = "closing";
   sessions.delete(id);
+  if (s.reconcileData) {
+    try { scheduleReconcilePasses(s.player, s.reconcileData.takenGroups, s.reconcileData.placedList); } catch (_) {}
+  }
   finishResolve(s, canceledResponse());
   deferVc(s, "close", () => { try { s.container?.close(s.player); } catch (e) { logErr("close failed", e, {}); } });
   return true;
@@ -937,8 +1053,12 @@ export class ChestFormData {
       const prev = sessions.get(player.id);
       if (prev) {
         prev.canceled = true;
+        prev.clickFinalized = true;
         prev.state = "closing";
         sessions.delete(player.id);
+        if (prev.reconcileData) {
+          try { scheduleReconcilePasses(prev.player, prev.reconcileData.takenGroups, prev.reconcileData.placedList); } catch (_) {}
+        }
         finishResolve(prev, canceledResponse());
         deferVc(prev, "close-prev", () => { try { prev.container?.close(prev.player); } catch (e) { logErr("close prev failed", e, {}); } });
       }
@@ -956,6 +1076,9 @@ export class ChestFormData {
         clicked: false,
         canceled: false,
         resolved: false,
+        clickFinalized: false,
+        reconcileData: null,
+        clickResponse: null,
         state: "pending",
         busy: 0,
         resolve,
@@ -972,7 +1095,8 @@ export class ChestFormData {
           throw new Error("VirtualContainer API unavailable (requires @minecraft/server 2.13.0-beta)");
         }
         const lang = langPackFor(player);
-        const title = truncateTitle(flattenRawText(form.#titleFragments, lang) || DEFAULT_TITLE);
+        const fallbackTitle = lookupLang(lang, DEFAULT_TITLE_KEY) || "Shopkeeper";
+        const title = truncateTitle(flattenRawText(form.#titleFragments, lang) || fallbackTitle);
         const container = mgr.create({ size, title });
         session.container = container;
         for (let i = 0; i < size; i++) {

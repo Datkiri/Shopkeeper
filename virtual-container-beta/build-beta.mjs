@@ -99,7 +99,7 @@ patchFile(path.join(extDir, "policyAdminUi.js"), [[
   if (!uiMode.includes(setAnchor)) throw new Error("uiMode.js setUiMode anchor not found");
   uiMode = uiMode.replace(setAnchor,
     '\t// BETA VirtualContainer: khoá Chest UI, không cho đổi sang ActionForm.\n'
-    + '\treturn { ok: false, mode: UI_MODE_CHEST, message: { rawtext: [{ translate: "shopkeeper.prefix" }, { text: "Bản BETA VirtualContainer luôn dùng Chest UI (container ảo)." }] } };\n'
+    + '\treturn { ok: false, mode: UI_MODE_CHEST, message: { rawtext: [{ translate: "shopkeeper.prefix" }, { text: " " }, { translate: "shopkeeper.beta.ui.locked" }] } };\n'
     + setAnchor);
 
   const afAnchor = `export function isActionFormMode(worldRef) {
@@ -167,7 +167,7 @@ main = main.replace(evAnchor, `mc.system.afterEvents.scriptEventReceive.subscrib
 	const shopName = parts[0] || "";
 	const link = parts.slice(1).join("/");
 	mc.system.run(() => {
-		if (!shopName) { player.sendMessage("§c[Shopkeeper Beta] Dùng: /scriptevent shopkeeperbeta:vc <shop> [link]"); return; }
+		if (!shopName) { player.sendMessage({ rawtext: [{ translate: "shopkeeper.beta.vc.usage" }] }); return; }
 		openVirtualTradeUi(player, shopName, link);
 	});
 });
@@ -176,7 +176,7 @@ mc.system.afterEvents.scriptEventReceive.subscribe(ev => {
 	if (ev.id !== "shopkeeperbeta:vcstats") return;
 	const player = ev.sourceEntity;
 	if (!player || player.typeId !== "minecraft:player" || !isAdminNow(player)) return;
-	mc.system.run(() => player.sendMessage("§7[Shopkeeper Beta] " + JSON.stringify({ trade: virtualTradeUiStats(), form: virtualChestFormStats() })));
+	mc.system.run(() => player.sendMessage({ rawtext: [{ translate: "shopkeeper.beta.prefix" }, { text: " " + JSON.stringify({ trade: virtualTradeUiStats(), form: virtualChestFormStats() }) }] }));
 });
 
 ` + evAnchor);
