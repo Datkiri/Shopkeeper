@@ -815,4 +815,28 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   initVirtualChestForm({ handoffGraceTicks: 0 });
 }
 
+/* ------------------------------------------------------------------ */
+/* T. Shift+Click: item lands in bag BEFORE the after-event fires      */
+/* ------------------------------------------------------------------ */
+{
+  clearInv();
+  inv.addItem(new mc.ItemStack("minecraft:diamond", 2)); // player's own diamonds
+  const form = new ChestFormData("54").title("ShiftTake");
+  form.button(10, "Kim cương", undefined, "minecraft:diamond", 1);
+  const p = form.show(player);
+  flush();
+  const c = mc.__created.at(-1);
+  const display = c.getItem(10).clone();
+  // Shift+Click moves the display stack straight into the bag BEFORE the
+  // after-event fires, so the baseline read in the handler already includes it.
+  // A named stack does not merge with the plain own diamonds in real Bedrock.
+  inv.setItem(1, display.clone());
+  fireChange(c, 10, display, undefined);
+  flush();
+  await p;
+  eq("shift-click: taken display reclaimed, own 2 untouched", invCount("minecraft:diamond"), 2);
+  eq("shift-click: slot restored", c.getItem(10)?.nameTag, "§rKim cương");
+  eq("shift-click: slot restored amount", c.getItem(10)?.amount, 1);
+}
+
 console.log(`PASS: ${pass} VirtualContainer ChestFormData assertions (render + click + anti-dupe + handoff reuse + restricted-execution)`);

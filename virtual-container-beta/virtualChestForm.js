@@ -192,6 +192,22 @@ function clearCursor(player) {
   }
 }
 
+/**
+ * True when the player's cursor holds no stack at event time. A normal click
+ * leaves the taken display stack on the cursor (cleared before reconcile), so
+ * the bag count is unchanged. Shift+Click sends the stack straight into the
+ * bag BEFORE the after-event fires, leaving the cursor empty — in that case
+ * the baseline already includes the taken stack and exact-key reclaim must
+ * still be allowed.
+ */
+function isShiftLikeClick(player) {
+  try {
+    const comp = player?.getComponent?.("minecraft:cursor_inventory");
+    const cur = comp?.item;
+    return !cur || (Number(cur.amount ?? 0) <= 0);
+  } catch (_) { return false; }
+}
+
 const OPEN_REASON_KEYS = {
   ContainerScreenOpen: "shopkeeper.beta.reason.container_open",
   PlayerDead: "shopkeeper.beta.reason.dead",
@@ -528,8 +544,9 @@ function aggregateEvents(events) {
       if (cur) {
         cur.amount += e.taken.amount;
         if (e.baseline != null && (cur.baseline == null || e.baseline < cur.baseline)) cur.baseline = e.baseline;
+        if (e.shiftLike) cur.shiftLike = true;
       } else {
-        const group = { desc: e.taken, amount: e.taken.amount, baseline: e.baseline };
+        const group = { desc: e.taken, amount: e.taken.amount, baseline: e.baseline, shiftLike: e.shiftLike === true };
         byKey.set(k, group);
         takenGroups.push(group);
       }
@@ -548,7 +565,7 @@ function ensureBaselines(player, takenGroups) {
   }
 }
 
-function reclaimFromPlayer(player, desc, baseline, totalAmount) {
+function reclaimFromPlayer(player, desc, baseline, totalAmount, shiftLike) {
   let remaining = totalAmount ?? desc?.amount ?? 0;
   if (remaining <= 0) return 0;
   let inv = null;
@@ -556,43 +573,74 @@ function reclaimFromPlayer(player, desc, baseline, totalAmount) {
   if (!inv) return remaining;
 
   const now = countTypeId(inv, desc.typeId);
-  const gained = Math.max(0, now - (baseline ?? 0));
-  const budget = Math.min(remaining, gained);
-  if (budget <= 0) return remaining;
-
-  let left = budget;
+  const baselineDelta = Math.max(0, now - (baseline ?? 0));
   const exact = keyOf(desc);
-  for (const mode of ["exact", "typeId"]) {
-    for (let i = 0; i < inv.size && left > 0; i++) {
-      let it = null;
-      try { it = inv.getItem(i); } catch (_) { continue; }
-      if (!it) continue;
-      if (mode === "exact") {
-        if (keyOf(describeStack(it)) !== exact) continue;
-      } else if (String(it.typeId) !== desc.typeId) {
-        continue;
+
+  // 1) Exact-key pass: the key identifies the display stack precisely. On a
+  //    Shift+Click the stack lands in the bag BEFORE the after-event, so the
+  //    baseline already includes it — allow reclaiming up to `remaining`.
+  //    On a normal click the bag count only grows when the cursor refund lands
+  //    (baselineDelta), so keep the baseline guard there.
+  const exactBudget = shiftLike ? remaining : Math.min(remaining, baselineDelta);
+  let left = exactBudget;
+  for (let i = 0; i < inv.size && left > 0; i++) {
+    let it = null;
+    try { it = inv.getItem(i); } catch (_) { continue; }
+    if (!it) continue;
+    if (keyOf(describeStack(it)) !== exact) continue;
+    const have = Number(it.amount ?? 1) || 1;
+    const take = Math.min(have, left);
+    let removed = false;
+    try {
+      if (have - take <= 0) {
+        inv.setItem(i, undefined);
+        removed = true;
+      } else {
+        const copy = it.clone ? it.clone() : it;
+        copy.amount = have - take;
+        inv.setItem(i, copy);
+        removed = true;
       }
-      const have = Number(it.amount ?? 1) || 1;
-      const take = Math.min(have, left);
-      let removed = false;
-      try {
-        if (have - take <= 0) {
-          inv.setItem(i, undefined);
-          removed = true;
-        } else {
-          const copy = it.clone ? it.clone() : it;
-          copy.amount = have - take;
-          inv.setItem(i, copy);
-          removed = true;
-        }
-      } catch (e) {
-        log("reclaim write failed", { error: errText(e) });
-      }
-      if (removed) left -= take;
+    } catch (e) {
+      log("reclaim write failed", { error: errText(e) });
     }
-    if (left <= 0) break;
+    // Only count it as reclaimed once the write actually succeeded.
+    if (removed) left -= take;
   }
-  return remaining - (budget - left);
+  const exactReclaimed = exactBudget - left;
+
+  // 2) TypeId fallback: only for what the exact pass missed (Bedrock
+  //    normalises lore/NBT on a cursor transfer), and capped by the bag
+  //    increase since baseline (minus what exact already reclaimed) so
+  //    pre-existing stacks are never touched.
+  let typeBudget = Math.min(remaining - exactReclaimed, Math.max(0, baselineDelta - exactReclaimed));
+  let typeLeft = typeBudget;
+  for (let i = 0; i < inv.size && typeLeft > 0; i++) {
+    let it = null;
+    try { it = inv.getItem(i); } catch (_) { continue; }
+    if (!it) continue;
+    if (String(it.typeId) !== desc.typeId) continue;
+    const have = Number(it.amount ?? 1) || 1;
+    const take = Math.min(have, typeLeft);
+    let removed = false;
+    try {
+      if (have - take <= 0) {
+        inv.setItem(i, undefined);
+        removed = true;
+      } else {
+        const copy = it.clone ? it.clone() : it;
+        copy.amount = have - take;
+        inv.setItem(i, copy);
+        removed = true;
+      }
+    } catch (e) {
+      log("reclaim write failed", { error: errText(e) });
+    }
+    if (removed) typeLeft -= take;
+  }
+
+  const typeReclaimed = typeBudget - typeLeft;
+  return remaining - exactReclaimed - typeReclaimed;
 }
 
 function sweepDroppedItems(player, desc, amount) {
@@ -660,7 +708,7 @@ function reclaimTaken(player, takenGroups) {
   if (!player || isPlayerGone(player)) return;
   for (const g of takenGroups || []) {
     try {
-      let left = reclaimFromPlayer(player, g.desc, g.baseline, g.amount);
+      let left = reclaimFromPlayer(player, g.desc, g.baseline, g.amount, g.shiftLike === true);
       if (left > 0) left = sweepDroppedItems(player, g.desc, left);
       if (left > 0) log("reclaim incomplete", { player: player.name, typeId: g.desc.typeId, amount: left });
       else log("reclaimed taken item", { player: player.name, typeId: g.desc.typeId, amount: g.amount });
@@ -812,13 +860,19 @@ function handleItemChange(ev) {
     // read is blocked in restricted mode, it is retried in the deferred flush
     // (still before the container closes, so the cursor stack is not in the bag).
     let baseline = null;
-    if (taken) baseline = readBagCount(player, taken.typeId);
+    let shiftLike = false;
+    if (taken) {
+      baseline = readBagCount(player, taken.typeId);
+      // Shift+Click sends the stack straight into the bag before this event,
+      // leaving the cursor empty — the baseline then already includes it.
+      shiftLike = isShiftLikeClick(player);
+    }
 
     // Snapshot the display stack + render epoch NOW: the slot may be re-rendered
     // by the next form before this batch is flushed.
     const dispStack = session.displays.get(slot);
     session.pending.push({
-      slot, taken, placed, baseline,
+      slot, taken, placed, baseline, shiftLike,
       epoch: session.epoch,
       restoreStack: dispStack ? cloneStack(dispStack) : null,
     });

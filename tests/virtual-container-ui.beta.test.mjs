@@ -416,4 +416,17 @@ eq("async close: trade opens after close event", opened.length, openedBefore + 1
 eq("async close: taken item reclaimed after close", invCount("minecraft:diamond"), 0);
 eq("async close: session cleared", virtualTradeUiStats().sessions, 0);
 
+/* Shift+Click: item lands in bag BEFORE the after-event fires (baseline
+   already includes it) — exact-key reclaim must still remove the taken stack. */
+clearInv();
+inv.addItem(new mc.ItemStack("minecraft:diamond", 2)); // player's own diamonds
+openVirtualTradeUi(player, "shop1", "");
+flush();
+const cShift = mc.__created.at(-1);
+const sellShift = cShift.getItem(0).clone(); // diamond amount 1
+inv.addItem(sellShift.clone()); // Shift+Click: straight into the bag
+click(cShift, 0, sellShift, undefined);
+flush();
+eq("shift-click: taken display reclaimed, own stack intact", invCount("minecraft:diamond"), 2);
+
 console.log(`PASS: ${pass} VirtualContainer beta UI assertions (incl. restricted-execution regression)`);
