@@ -1,8 +1,14 @@
 # Shopkeeper — BETA: VirtualContainer UI (Bedrock 1.26.70 preview)
 
 Bản **thử nghiệm**, dùng Script API **beta** `@minecraft/server 2.13.0-beta` +
-`@minecraft/server-ui 2.5.0-beta` (Bedrock **1.26.70 preview**, bật **Beta APIs**
+`@minecraft/server-ui 2.5.0-beta` (Bedrock **1.26.70**, bật **Beta APIs**
 trong world). **Không** thay thế bản stable `v1.3.2`.
+
+> **Manifest phải ghi `2.13.0-beta` / `2.5.0-beta`.** Chuỗi tên gói npm
+> `2.13.0-beta.1.26.70-preview.24` bị BDS từ chối ở **cả** 1.26.70.3 (release)
+> lẫn 1.26.70.24 (preview); danh sách module thực tế chỉ có `0.1.0`, `1.19.0`,
+> `2.12.0`, `2.13.0-beta`, `3.0.0-alpha`. Bản build trước đó vì thế không thể
+> load được trong game. `build-beta.mjs` đã sửa.
 
 ## File
 

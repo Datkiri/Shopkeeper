@@ -404,6 +404,7 @@ class EventSignal {
 
 class AfterEvents {
   get worldLoad() { return new EventSignal("after", "worldLoad"); }
+  get playerLeave() { return new EventSignal("after", "playerLeave"); }
   get entityHurt() { return new EventSignal("after", "entityHurt"); }
   get entityDie() { return new EventSignal("after", "entityDie"); }
   get entityHeal() { return new EventSignal("after", "entityHeal"); }

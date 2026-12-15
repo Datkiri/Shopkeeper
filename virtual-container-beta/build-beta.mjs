@@ -20,8 +20,15 @@ const BP = "Shopkeeper Behavior Pack";
 const RP = "Shopkeeper Resource Pack";
 const OUT = path.join(ROOT, "Shopkeeper-Beta-VirtualContainer-1.26.70.mcaddon");
 
-const SERVER_BETA = "2.13.0-beta.1.26.70-preview.24";
-const UI_BETA = "2.5.0-beta.1.26.70-preview.24";
+// manifest.json phải dùng TÊN PHIÊN BẢN MODULE mà Bedrock hiểu, không phải
+// tên gói npm. Đã đo trên BDS 1.26.70.3 (release) VÀ 1.26.70.24 (preview):
+//   available = 0.1.0 | 1.19.0 | 2.12.0 | 2.13.0-beta | 3.0.0-alpha
+// Chuỗi "2.13.0-beta.1.26.70-preview.24" bị từ chối ở CẢ HAI bản → pack
+// không bao giờ load được. Giữ comment ở đây cho biết bản preview nguồn.
+// Nguồn npm: @minecraft/server 2.13.0-beta.1.26.70-preview.24
+//            @minecraft/server-ui 2.5.0-beta.1.26.70-preview.24
+const SERVER_BETA = "2.13.0-beta";
+const UI_BETA = "2.5.0-beta";
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "sk-vc-beta-"));
 const wBP = path.join(work, BP), wRP = path.join(work, RP);
