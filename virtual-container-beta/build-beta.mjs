@@ -45,6 +45,13 @@ fs.copyFileSync(
   path.join(ROOT, "virtual-container-beta", "virtualChestForm.js"),
   path.join(wBP, "scripts", "virtualChestForm.js"),
 );
+// ActionFormData / ModalFormData wrappers: wait for the virtual screen to close
+// before showing so Chest UI -> ActionForm transitions never hit
+// ContainerScreenOpen / PreviousScreenClosing.
+fs.copyFileSync(
+  path.join(ROOT, "virtual-container-beta", "virtualForms.js"),
+  path.join(wBP, "scripts", "virtualForms.js"),
+);
 // Bundle vi/en texts from the CURRENT RP .lang files so {translate} fragments
 // render inside VirtualContainer ItemStacks (nameTag/lore are plain strings).
 fs.writeFileSync(
@@ -71,15 +78,28 @@ const extDir = path.join(wBP, "scripts", "extensions");
 patchFile(path.join(extDir, "folderSetUi.js"), [[
   'import { ChestFormData } from "./forms";',
   'import { ChestFormData } from "../virtualChestForm.js";',
+], [
+  'import { ActionFormData, ModalFormData } from "@minecraft/server-ui";',
+  'import { ActionFormData, ModalFormData } from "../virtualForms.js";',
 ]], "virtualChestForm.js");
 patchFile(path.join(extDir, "mailboxUi.js"), [[
   'import { ChestFormData } from "./forms.js";',
   'import { ChestFormData } from "../virtualChestForm.js";',
+], [
+  'import { ActionFormData } from "@minecraft/server-ui";',
+  'import { ActionFormData } from "../virtualForms.js";',
 ]], "virtualChestForm.js");
 patchFile(path.join(extDir, "policyAdminUi.js"), [[
   'import { ChestFormData } from "./forms.js";',
   'import { ChestFormData } from "../virtualChestForm.js";',
+], [
+  'import { ActionFormData, ModalFormData } from "@minecraft/server-ui";',
+  'import { ActionFormData, ModalFormData } from "../virtualForms.js";',
 ]], "virtualChestForm.js");
+patchFile(path.join(extDir, "forms.js"), [[
+  "import { ActionFormData } from '@minecraft/server-ui';",
+  "import { ActionFormData } from '../virtualForms.js';",
+]], "virtualForms.js");
 
 // 1c. lock the beta build to Chest UI: /e:ui and the settings toggle stay
 //     harmless instead of switching back to ActionForm (which would hide the
@@ -134,6 +154,10 @@ main = main.replace(importAnchor,
 const formsImport = 'import { ChestFormData } from "./extensions/forms";';
 if (!main.includes(formsImport)) throw new Error("main.js ChestFormData import anchor not found");
 main = main.replace(formsImport, "// ChestFormData -> ./virtualChestForm.js (BETA VirtualContainer)");
+// Route ActionFormData / ModalFormData through the VirtualContainer-aware wrappers.
+const uiImport = 'import { ActionFormData, ModalFormData } from "@minecraft/server-ui";';
+if (!main.includes(uiImport)) throw new Error("main.js server-ui import anchor not found");
+main = main.replace(uiImport, 'import { ActionFormData, ModalFormData } from "./virtualForms.js";');
 
 // Init right after the stores are created (all deps defined above, enhancedTradeUi is hoisted).
 const storeAnchor = 'const policyStore = createPolicyStore(mc.world, tradeStore);';
@@ -185,11 +209,11 @@ fs.writeFileSync(mainPath, mainEol === "\r\n" ? main.replace(/\n/g, "\r\n") : ma
 // 3. manifests — bump engine + beta dependencies.
 const bpManifestPath = path.join(wBP, "manifest.json");
 const bpMan = JSON.parse(fs.readFileSync(bpManifestPath, "utf8"));
-bpMan.header.version = [1, 4, 0];
+bpMan.header.version = [1, 5, 0];
 bpMan.header.min_engine_version = [1, 26, 70];
 bpMan.header.name = "§l§aShopkeeper MCPE §e[BETA VirtualContainer]";
 bpMan.header.description = "§l§b©Datkiri001 §7— beta UI thử nghiệm (1.26.70 preview + Beta APIs)";
-for (const m of bpMan.modules) m.version = [1, 4, 0];
+for (const m of bpMan.modules) m.version = [1, 5, 0];
 bpMan.dependencies = bpMan.dependencies.map(d => {
   if (d.module_name === "@minecraft/server") return { ...d, version: SERVER_BETA };
   if (d.module_name === "@minecraft/server-ui") return { ...d, version: UI_BETA };
@@ -203,7 +227,7 @@ rpMan.header.version = [1, 6, 0];
 rpMan.header.min_engine_version = [1, 26, 70];
 rpMan.header.name = "§l§aShopkeeper MCPE §e[BETA]";
 for (const m of rpMan.modules) m.version = [1, 6, 0];
-rpMan.dependencies = rpMan.dependencies.map(d => ({ ...d, version: [1, 4, 0] }));
+rpMan.dependencies = rpMan.dependencies.map(d => ({ ...d, version: [1, 5, 0] }));
 fs.writeFileSync(rpManifestPath, JSON.stringify(rpMan, null, "\t") + "\n");
 
 // 4. zip — tự ghi ZIP bằng zlib thay vì gọi binary `zip`, để build chạy được

@@ -11,16 +11,24 @@
  *   container.open(player) / container.close(player)
  *   world.afterEvents.virtualContainerItemChange / virtualContainerClose
  *
- * HOW A "CLICK" WORKS
+ * HOW A "CLICK" WORKS (SEAMLESS HANDOFF)
  *   A VirtualContainer holds real ItemStacks, so the client can pick them up
  *   exactly like a chest slot. `virtualContainerItemChange` is an *after*
  *   event: the take cannot be cancelled. Every change is therefore treated as
  *   a button press:
  *     1. the touched slot is restored to its display stack,
- *     2. the container is closed (cursor items return to the bag / drop),
+ *     2. the cursor stack is cleared (the picked-up icon is deleted),
  *     3. a delayed reconcile removes only the newly gained stacks and returns
  *        anything the player placed (baseline-guarded, anti-dupe),
- *     4. the show() promise resolves with { canceled:false, selection:slot }.
+ *     4. the show() promise resolves with { canceled:false, selection:slot }
+ *        while the container screen STAYS OPEN (state "handoff").
+ *   The caller's `.then` builds the next screen and calls form.show(player):
+ *     - same title + size  -> the same container is re-rendered in place
+ *       (no close, no reopen, no flicker between screens),
+ *     - different title/size, an ActionForm/ModalForm (see waitForVirtualClose)
+ *       or no next form within handoffGraceTicks -> the kept-open screen is
+ *       closed in the background, and any waiting screen opens as soon as the
+ *       virtualContainerClose event arrives.
  *   Player closing the screen resolves { canceled:true }.
  *
  * EXECUTION-MODE CONTRACT (same as virtualTradeUi.js)
@@ -51,6 +59,7 @@ const DEFAULT_RECONCILE_DELAY = 1;    // ticks after the close event
 const DEFAULT_RESOLVE_DELAY = 4;      // ticks before caller opens the next UI
 const DEFAULT_RECLAIM_RETRY_TICKS = [5, 15]; // extra reclaim passes after close
 const DEFAULT_CLOSE_TIMEOUT_TICKS = 40;      // fallback if close event never arrives
+const DEFAULT_HANDOFF_GRACE_TICKS = 4;       // keep the screen open for the next virtual form (2 system.run hops + margin)
 const MAX_LORE_LINES = 30;
 
 /** Same size table as extensions/constants.js CHEST_UI_SIZES (kept local so
@@ -92,22 +101,34 @@ const UI_BASENAME_MAP = (() => {
   return out;
 })();
 
-/** @type {{log:any,reconcileDelayTicks?:number,resolveDelayTicks?:number,reclaimRetryTicks?:number[],closeEventTimeoutTicks?:number}} */
+/** @type {{log:any,reconcileDelayTicks?:number,resolveDelayTicks?:number,reclaimRetryTicks?:number[],closeEventTimeoutTicks?:number,handoffGraceTicks?:number}} */
 let deps = { log: null };
 let wired = false;
 let initQueued = false;
 
-const stats = { opened: 0, clicks: 0, closed: 0, errors: 0 };
+const stats = { opened: 0, clicks: 0, closed: 0, errors: 0, reused: 0 };
 
 /**
- * player.id -> {
- *   id, player, container, size,
+ * player.id -> current session {
+ *   id, player, container, size, title, lang, defs, slotCount,
  *   displays: Map<slot, ItemStack>, descBySlot: Map<slot, descriptor>,
  *   pending: Array<{slot, taken, placed, baseline}>, flushScheduled,
- *   clicked, canceled, resolved, state, busy, resolve, reject,
+ *   clicked, canceled, resolved, state, busy, graceTimer, resolve, reject,
  * }
+ * states:
+ *   pending       show() called, container open scheduled
+ *   waiting       previous container of this player still closing -> open on close event
+ *   open          screen visible, accepts clicks
+ *   handoff       click resolved, screen kept open for the next ChestFormData
+ *   reuse-pending next form with same title/size accepted, re-render scheduled
+ *   closing       close requested, waiting for virtualContainerClose
+ *   closed/failed terminal
  */
 const sessions = new Map();
+/** container -> session (keeps closing/replaced sessions reachable from events). */
+const containerSessions = new Map();
+/** player.id -> Set<resolve> waiting for the virtual screen to close (Action/Modal forms). */
+const externalWaiters = new Map();
 
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
@@ -730,9 +751,12 @@ function handleItemChange(ev) {
     const container = ev.container;
     const player = ev.player;
     if (!container || !player?.id) return;
-    const session = sessions.get(player.id);
-    if (!session || session.container !== container) return;
-    if (session.state !== "open") return;
+    const session = containerSessions.get(container);
+    if (!session || session.player?.id !== player.id) return;
+    // "handoff" / "reuse-pending": the kept-open screen can still receive a
+    // stray click before the next form is rendered; it is restored + reconciled
+    // without dispatching a click.
+    if (session.state !== "open" && session.state !== "handoff" && session.state !== "reuse-pending") return;
 
     const slot = Number(ev.slot);
     if (!Number.isInteger(slot) || slot < 0 || slot >= session.size) return;
@@ -777,7 +801,14 @@ function handleItemChange(ev) {
     let baseline = null;
     if (taken) baseline = readBagCount(player, taken.typeId);
 
-    session.pending.push({ slot, taken, placed, baseline });
+    // Snapshot the display stack + render epoch NOW: the slot may be re-rendered
+    // by the next form before this batch is flushed.
+    const dispStack = session.displays.get(slot);
+    session.pending.push({
+      slot, taken, placed, baseline,
+      epoch: session.epoch,
+      restoreStack: dispStack ? cloneStack(dispStack) : null,
+    });
     scheduleFlush(session);
   } catch (e) {
     logErr("itemChange handler failed", e, { restricted: isRestrictedError(e) });
@@ -798,14 +829,21 @@ function scheduleFlush(session) {
     batch = events;
     if (!events.length) return;
 
-    // 1. Restore every touched slot to its display stack (grid never looks modified).
+    // 1. Restore every touched slot of the CURRENT render to its display stack
+    //    (grid never looks modified). Events from an older render epoch already
+    //    had their slot overwritten by the next form, so they are only
+    //    reconciled (cursor cleared + taken item reclaimed) without touching
+    //    the new screen.
+    const freshEvents = [];
     for (const e of events) {
-      const restore = session.displays.get(e.slot);
+      if (e.epoch !== session.epoch) continue;
+      freshEvents.push(e);
+      const restore = e.restoreStack || session.displays.get(e.slot);
       container.setItem(e.slot, restore ? cloneStack(restore) : undefined);
     }
 
-    // 1b. Clear the cursor stack picked up by the click BEFORE closing the
-    //     screen, otherwise the display item stays on the player's cursor.
+    // 1b. Clear the cursor stack picked up by the click so the display item
+    //     does not stay on the player's cursor.
     clearCursor(session.player);
 
     // 2. Aggregate what was taken / placed across all events in this batch.
@@ -813,39 +851,38 @@ function scheduleFlush(session) {
     const { takenGroups, placedList } = aggregateEvents(events);
     ensureBaselines(player, takenGroups);
 
-    // Late event after the click was already consumed, or user closed meanwhile:
-    // restore + reconcile only, never dispatch a second click.
-    if (session.clicked || session.canceled || session.resolved) {
+    // Late event after the click was already consumed, screen closed meanwhile,
+    // or a stray click from the previous render: reconcile only, never dispatch
+    // a click on the current form.
+    if (session.clicked || session.canceled || session.resolved
+        || session.state !== "open" || !freshEvents.length) {
       scheduleReconcilePasses(player, takenGroups, placedList);
       return;
     }
 
-    // 3. Consume the click. Do NOT resolve yet: the API closes the screen
-    //    asynchronously and raises virtualContainerClose only after the client
-    //    closed its UI and pending inventory requests finished (including the
-    //    cursor stack refund). Reconciliation + resolve run from handleClose.
+    // 3. Consume the click and KEEP THE SCREEN OPEN (handoff). The show()
+    //    promise resolves right away so the caller can build the next screen;
+    //    the same container is re-rendered when that form has the same
+    //    title/size (no close, no flicker). If nothing arrives within
+    //    handoffGraceTicks the screen is closed in the background.
+    //    No close event is involved anymore, so reconciliation starts now.
     session.clicked = true;
-    session.state = "closing";
+    session.state = "handoff";
     stats.clicks++;
     session.reconcileData = { takenGroups, placedList };
-    session.clickResponse = { canceled: false, selection: events[0].slot, inventorySlot: null };
-    let closeRequested = false;
-    try {
-      container.close(player);
-      closeRequested = true;
-    } catch (e) {
-      logErr("close after click failed", e, { restricted: isRestrictedError(e) });
-    }
-    if (!closeRequested) {
-      finishClick(session);
-    } else if (!session.clickFinalized) {
-      scheduleCloseFallback(session);
-    }
+    session.clickResponse = { canceled: false, selection: freshEvents[0].slot, inventorySlot: null };
+    try { scheduleReconcilePasses(player, takenGroups, placedList); }
+    catch (e) { logErr("schedule reconcile failed", e, {}); }
+    finishResolve(session, session.clickResponse);
+    scheduleHandoffGrace(session);
   }, (e) => {
     // Safety net: a restore failed. Close the grid, reclaim whatever was taken
     // (so a failed restore cannot leak an item), and cancel the click.
     session.flushScheduled = false;
+    cancelGrace(session);
     session.state = "closing";
+    const container = session.container;
+    if (container && containerSessions.get(container) === session) containerSessions.delete(container);
     if (sessions.get(session.id) === session) sessions.delete(session.id);
     stats.errors++;
     logErr("process click failed; closing grid", e, { restricted: isRestrictedError(e) });
@@ -862,78 +899,289 @@ function scheduleFlush(session) {
       catch (e2) { logErr("fallback reconcile failed", e2, {}); }
     }
     clearCursor(player);
-    try { session.container?.close?.(player); } catch (_) {}
+    try { container?.close?.(player); } catch (_) {}
+    session.state = "closed";
     finishResolve(session, canceledResponse());
+    afterScreenFreed(session.id);
   });
   if (!scheduled) {
     session.flushScheduled = false;
     session.state = "closing";
+    if (session.container && containerSessions.get(session.container) === session) containerSessions.delete(session.container);
     if (sessions.get(session.id) === session) sessions.delete(session.id);
     finishResolve(session, canceledResponse());
   }
 }
 
-/**
- * Complete a click after the container screen actually closed. Runs in normal
- * execution mode and schedules the anti-dupe reconciliation, then resolves the
- * show() promise so the caller can open the next screen without hitting
- * PreviousScreenClosing.
- */
-function finishClick(session) {
-  if (!session || session.clickFinalized) return;
-  session.clickFinalized = true;
-  const player = session.player;
-  const data = session.reconcileData || { takenGroups: [], placedList: [] };
-  const response = session.clickResponse || canceledResponse();
-  session.state = "closed";
-  if (sessions.get(session.id) === session) sessions.delete(session.id);
-  const run = () => {
-    clearCursor(player);
-    try { scheduleReconcilePasses(player, data.takenGroups, data.placedList); }
-    catch (e) { logErr("reconcile after close failed", e, {}); }
-    try {
-      mc.system.runTimeout(() => finishResolve(session, response), delayTicks("resolveDelayTicks", DEFAULT_RESOLVE_DELAY));
-    } catch (e) {
-      logErr("schedule resolve failed", e, {});
-      finishResolve(session, response);
-    }
-  };
-  try { mc.system.run(run); }
-  catch (e) { logErr("schedule finish click failed", e, {}); run(); }
+/* ------------------------------------------------------------------ */
+/* Seamless handoff helpers                                            */
+/* ------------------------------------------------------------------ */
+
+/** True while this player still owns a VirtualContainer whose close event has not fired yet. */
+function hasTrackedContainer(playerId) {
+  for (const s of containerSessions.values()) {
+    if (s.player?.id === playerId) return true;
+  }
+  return false;
 }
 
-/** Fallback when the close event never arrives (e.g. screen was never shown). */
+function cancelGrace(session) {
+  if (!session || session.graceTimer == null) return;
+  const t = session.graceTimer;
+  session.graceTimer = null;
+  try { mc.system.clearRun(t); } catch (_) {}
+}
+
+/** Keep the screen open for a few ticks so the next ChestFormData can reuse it. */
+function scheduleHandoffGrace(session) {
+  cancelGrace(session);
+  try {
+    session.graceTimer = mc.system.runTimeout(() => {
+      session.graceTimer = null;
+      if (session.state !== "handoff" || !session.clicked) return;
+      // No next ChestFormData arrived: close the kept-open screen in the background.
+      closeHandoffSession(session);
+    }, delayTicks("handoffGraceTicks", DEFAULT_HANDOFF_GRACE_TICKS));
+  } catch (e) {
+    logErr("schedule handoff grace failed", e, {});
+    closeHandoffSession(session);
+  }
+}
+
+/** Close a kept-open (handoff) screen in the background. Its click promise is already resolved. */
+function closeHandoffSession(session) {
+  if (!session || session.state !== "handoff") return;
+  session.state = "closing";
+  const container = session.container;
+  if (!container || containerSessions.get(container) !== session) {
+    session.state = "closed";
+    if (sessions.get(session.id) === session) sessions.delete(session.id);
+    afterScreenFreed(session.id);
+    return;
+  }
+  deferVc(session, "close-handoff", () => {
+    if (session.state !== "closing") return;
+    try { container.close(session.player); }
+    catch (e) { logErr("close handoff failed", e, {}); }
+  });
+  scheduleCloseFallback(session);
+}
+
+/** Fallback when a close event never arrives (e.g. the screen was never shown). */
 function scheduleCloseFallback(session) {
   try {
     mc.system.runTimeout(() => {
-      if (session.clickFinalized || !session.clicked || session.state !== "closing") return;
-      log("close event timeout; finalizing click", { player: session.player?.name });
-      finishClick(session);
+      const container = session.container;
+      if (!container || containerSessions.get(container) !== session) return;
+      if (session.state !== "closing") return;
+      log("close event timeout; finalizing close", { player: session.player?.name });
+      containerSessions.delete(container);
+      session.state = "closed";
+      if (sessions.get(session.id) === session) sessions.delete(session.id);
+      if (!session.resolved) finishResolve(session, canceledResponse());
+      afterScreenFreed(session.id);
     }, delayTicks("closeEventTimeoutTicks", DEFAULT_CLOSE_TIMEOUT_TICKS));
   } catch (e) { logErr("schedule close fallback failed", e, {}); }
 }
 
+/**
+ * Release ActionForm/ModalForm.show() callers that were waiting for the
+ * virtual screen to close. Resolved inside system.run so the waiting form's
+ * native show() runs in normal execution mode, not in the restricted
+ * afterEvent callback that delivered virtualContainerClose.
+ */
+function resolveExternalWaiters(playerId) {
+  const set = externalWaiters.get(playerId);
+  if (!set || !set.size) return;
+  externalWaiters.delete(playerId);
+  const list = [...set];
+  const run = () => { for (const resolve of list) { try { resolve(); } catch (_) {} } };
+  try { mc.system.run(run); }
+  catch (_) { run(); }
+}
+
+/** Called whenever a container's close event arrived: open a waiting screen or release waiters. */
+function afterScreenFreed(playerId) {
+  if (!playerId) return;
+  if (hasTrackedContainer(playerId)) return;
+  const cur = sessions.get(playerId);
+  if (cur && cur.state === "waiting") {
+    openSession(cur);
+    return;
+  }
+  resolveExternalWaiters(playerId);
+}
+
+/** Ask the current virtual screen of a player to close now (skips handoff grace). */
+function requestScreenClose(playerId) {
+  const cur = sessions.get(playerId);
+  if (!cur) return;
+  if (cur.state === "handoff") {
+    closeHandoffSession(cur);
+    return;
+  }
+  if (cur.state === "open" || cur.state === "reuse-pending" || cur.state === "pending") {
+    cancelGrace(cur);
+    cur.canceled = true;
+    if (!cur.resolved) finishResolve(cur, canceledResponse());
+    const container = cur.container;
+    if (!container || containerSessions.get(container) !== cur) {
+      cur.state = "closed";
+      if (sessions.get(playerId) === cur) sessions.delete(playerId);
+      return;
+    }
+    cur.state = "closing";
+    deferVc(cur, "close-external", () => {
+      if (cur.state !== "closing") return;
+      try { container.close(cur.player); }
+      catch (e) { logErr("close external failed", e, {}); }
+    });
+    scheduleCloseFallback(cur);
+  }
+  // "waiting"/"closing": the close event is already on its way.
+}
+
+/**
+ * Pre-compute every slot's ItemStack for a form so the actual container writes
+ * stay inside the deferVc() callbacks (privilege scanner requirement).
+ */
+function buildRenderPlan(defs, lang, size, slotCount) {
+  const plan = [];
+  for (let i = 0; i < size; i++) {
+    const def = defs[i];
+    const stack = def ? buildItemStack(def, lang) : null;
+    if (!stack) { plan.push({ slot: i, stack: null, snapshot: null, desc: null }); continue; }
+    // Keep our own snapshot for restore: the stack handed to setItem is owned
+    // by the container afterwards and may become stale once the player takes it.
+    plan.push({ slot: i, stack, snapshot: cloneStack(stack) || stack, desc: describeStack(stack) });
+  }
+  if (slotCount > MAX_SLOTS) {
+    log("slots above 54 are not rendered", { requested: slotCount, rendered: size });
+  }
+  return plan;
+}
+
+/** Open a session's container once no other container of this player is pending close. */
+function openSession(session) {
+  if (!session) return;
+  if (session.state !== "pending" && session.state !== "waiting") return;
+  if (session.canceled || session.resolved) return;
+  if (sessions.get(session.id) !== session) return;
+  session.state = "pending";
+  const scheduled = deferVc(session, "open", () => {
+    ensureWiredInNormalMode();
+    if (session.canceled || session.resolved) return;
+    if (sessions.get(session.id) !== session) return;
+    if (session.state !== "pending") return;
+    if (hasTrackedContainer(session.id)) {
+      // Another container of this player is still closing: open on its close event.
+      session.state = "waiting";
+      scheduleWaitSafety(session);
+      return;
+    }
+    const mgr = mc.world?.virtualContainerManager;
+    if (!mgr || typeof mgr.create !== "function") {
+      throw new Error("VirtualContainer API unavailable (requires @minecraft/server 2.13.0-beta)");
+    }
+    const container = mgr.create({ size: session.size, title: session.title });
+    session.container = container;
+    containerSessions.set(container, session);
+    session.epoch = (session.epoch || 0) + 1;
+    const plan = buildRenderPlan(session.defs, session.lang, session.size, session.slotCount);
+    session.displays.clear();
+    session.descBySlot.clear();
+    for (const entry of plan) {
+      container.setItem(entry.slot, entry.stack || undefined);
+      if (entry.stack) {
+        session.displays.set(entry.slot, entry.snapshot);
+        session.descBySlot.set(entry.slot, entry.desc);
+      }
+    }
+    container.open(session.player);
+    session.state = "open";
+  }, (e) => { cleanupFailedOpen(session, e); });
+  if (!scheduled) cleanupFailedOpen(session, new Error("failed to schedule VirtualContainer open"));
+}
+
+function cleanupFailedOpen(session, e) {
+  const container = session.container;
+  if (container && containerSessions.get(container) === session) containerSessions.delete(container);
+  session.container = null;
+  if (sessions.get(session.id) === session) sessions.delete(session.id);
+  session.state = "failed";
+  stats.errors++;
+  notifyOpenError(session.player, e);
+  finishReject(session, e);
+  afterScreenFreed(session.id);
+}
+
+/** Safety net for a waiting session when the previous close event never arrives. */
+function scheduleWaitSafety(session) {
+  try {
+    mc.system.runTimeout(() => {
+      if (session.state !== "waiting") return;
+      if (sessions.get(session.id) !== session) return;
+      log("wait for close event timed out; opening anyway", { player: session.player?.name });
+      for (const [c, s] of [...containerSessions]) {
+        if (s.player?.id === session.id) containerSessions.delete(c);
+      }
+      openSession(session);
+    }, delayTicks("closeEventTimeoutTicks", DEFAULT_CLOSE_TIMEOUT_TICKS));
+  } catch (e) { logErr("schedule wait safety failed", e, {}); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Event handlers                                                      */
+/* ------------------------------------------------------------------ */
+
 function handleClose(ev) {
   try {
     const player = ev.player;
-    if (!player?.id) return;
-    const session = sessions.get(player.id);
-    if (!session || session.container !== ev.container) return;
-    if (session.clicked && session.state === "closing") {
-      // Our close() request completed. Pending inventory requests are done, so
-      // the cursor stack refund has landed: reconcile + resolve now.
-      finishClick(session);
+    const container = ev.container;
+    if (!container) return;
+    const session = containerSessions.get(container);
+    if (!session) return;
+    containerSessions.delete(container);
+    const playerId = session.player?.id ?? player?.id;
+    cancelGrace(session);
+    const state = session.state;
+    if (state === "closing") {
+      // Server-requested close completed (handoff grace, replaced screen,
+      // external form, force close...). Settle the pending promise if needed,
+      // then let the next waiting screen open.
+      session.state = "closed";
+      if (playerId && sessions.get(playerId) === session) sessions.delete(playerId);
+      if (!session.resolved) finishResolve(session, canceledResponse());
+      afterScreenFreed(playerId);
       return;
     }
-    if (session.clicked || session.resolved) return;
+    if (state === "handoff" || state === "reuse-pending") {
+      // Player closed the screen between two forms (or while the next form was
+      // being prepared). The clicked promise is already settled.
+      session.state = "closed";
+      session.canceled = true;
+      stats.closed++;
+      if (playerId && sessions.get(playerId) === session) sessions.delete(playerId);
+      if (!session.resolved) finishResolve(session, canceledResponse());
+      afterScreenFreed(playerId);
+      return;
+    }
+    if (session.clicked || session.resolved) {
+      session.state = "closed";
+      if (playerId && sessions.get(playerId) === session) sessions.delete(playerId);
+      afterScreenFreed(playerId);
+      return;
+    }
+    // Player closed the screen (Esc / death / leave / UserBusy ...).
     session.state = "closed";
     session.canceled = true;
-    sessions.delete(player.id);
+    if (playerId && sessions.get(playerId) === session) sessions.delete(playerId);
     stats.closed++;
-    if (ev.reason === "UserBusy") log("screen not shown (UserBusy)", { player: player.name });
+    if (ev.reason === "UserBusy") log("screen not shown (UserBusy)", { player: player?.name });
     const response = canceledResponse();
     try { mc.system.run(() => finishResolve(session, response)); }
     catch (_) { finishResolve(session, response); }
+    afterScreenFreed(playerId);
   } catch (e) {
     logErr("close handler failed", e, {});
   }
@@ -944,16 +1192,25 @@ function handlePlayerLeave(ev) {
     const id = ev?.playerId ?? ev?.player?.id;
     if (!id) return;
     const session = sessions.get(id);
-    if (!session) return;
-    if (session.clicked && session.state === "closing") {
-      finishClick(session);
-      return;
+    const tracked = [];
+    for (const [c, s] of [...containerSessions]) {
+      if (s.player?.id === id) { containerSessions.delete(c); tracked.push(s); }
     }
-    session.state = "closed";
-    session.canceled = true;
-    sessions.delete(id);
-    finishResolve(session, canceledResponse());
-    log("session dropped on playerLeave", { id });
+    for (const s of tracked) {
+      cancelGrace(s);
+      s.state = "closed";
+      s.canceled = true;
+      if (!s.resolved) finishResolve(s, canceledResponse());
+    }
+    if (session) {
+      cancelGrace(session);
+      session.state = "closed";
+      session.canceled = true;
+      if (sessions.get(id) === session) sessions.delete(id);
+      if (!session.resolved) finishResolve(session, canceledResponse());
+    }
+    resolveExternalWaiters(id);
+    if (session || tracked.length) log("session dropped on playerLeave", { id });
   } catch (e) {
     logErr("playerLeave handler failed", e, {});
   }
@@ -998,6 +1255,7 @@ export function virtualChestFormStats() {
     clicks: stats.clicks,
     closed: stats.closed,
     errors: stats.errors,
+    reused: stats.reused,
   };
 }
 
@@ -1006,16 +1264,71 @@ export function closeVirtualChestForm(player) {
   const id = player?.id;
   const s = id ? sessions.get(id) : null;
   if (!s) return false;
+  cancelGrace(s);
   s.canceled = true;
   s.clickFinalized = true;
+  const container = s.container;
+  const tracked = !!(container && containerSessions.get(container) === s);
+  if (!tracked) {
+    s.state = "closed";
+    if (sessions.get(id) === s) sessions.delete(id);
+    if (!s.resolved) finishResolve(s, canceledResponse());
+    afterScreenFreed(id);
+    return true;
+  }
   s.state = "closing";
-  sessions.delete(id);
+  if (sessions.get(id) === s) sessions.delete(id);
   if (s.reconcileData) {
     try { scheduleReconcilePasses(s.player, s.reconcileData.takenGroups, s.reconcileData.placedList); } catch (_) {}
   }
-  finishResolve(s, canceledResponse());
-  deferVc(s, "close", () => { try { s.container?.close(s.player); } catch (e) { logErr("close failed", e, {}); } });
+  if (!s.resolved) finishResolve(s, canceledResponse());
+  deferVc(s, "close", () => {
+    if (s.state !== "closing") return;
+    try { container.close(s.player); } catch (e) { logErr("close failed", e, {}); }
+  });
+  scheduleCloseFallback(s);
   return true;
+}
+
+/**
+ * Resolves once the player's virtual container screen (if any) has fully
+ * closed. Used by the beta ActionFormData/ModalFormData wrappers
+ * (wrapUiFormClass) so a Chest UI button that opens an ActionForm does not hit
+ * ContainerScreenOpen / PreviousScreenClosing while the virtual screen is
+ * still in handoff.
+ */
+export function waitForVirtualClose(player) {
+  const id = player?.id;
+  if (!id) return Promise.resolve();
+  if (!hasTrackedContainer(id)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let set = externalWaiters.get(id);
+    if (!set) { set = new Set(); externalWaiters.set(id, set); }
+    set.add(resolve);
+    requestScreenClose(id);
+    try {
+      mc.system.runTimeout(() => {
+        const s = externalWaiters.get(id);
+        if (s && s.delete(resolve)) {
+          if (!s.size) externalWaiters.delete(id);
+          resolve();
+        }
+      }, delayTicks("closeEventTimeoutTicks", DEFAULT_CLOSE_TIMEOUT_TICKS));
+    } catch (_) { resolve(); }
+  });
+}
+
+/**
+ * Wrap an @minecraft/server-ui form class (ActionFormData / ModalFormData) so
+ * show() waits until any open VirtualContainer screen of that player closed.
+ */
+export function wrapUiFormClass(NativeFormClass) {
+  return class VirtualAwareForm extends NativeFormClass {
+    show(player) {
+      const nativeShow = super.show.bind(this);
+      return waitForVirtualClose(player).then(() => nativeShow(player));
+    }
+  };
 }
 
 /**
@@ -1098,26 +1411,100 @@ export class ChestFormData {
         reject(new Error("ChestFormData.show: invalid player"));
         return;
       }
-      // Replace any previous virtual screen of this player.
-      const prev = sessions.get(player.id);
-      if (prev) {
-        prev.canceled = true;
-        prev.clickFinalized = true;
-        prev.state = "closing";
-        sessions.delete(player.id);
-        if (prev.reconcileData) {
-          try { scheduleReconcilePasses(prev.player, prev.reconcileData.takenGroups, prev.reconcileData.placedList); } catch (_) {}
-        }
-        finishResolve(prev, canceledResponse());
-        deferVc(prev, "close-prev", () => { try { prev.container?.close(prev.player); } catch (e) { logErr("close prev failed", e, {}); } });
+      const playerId = player.id;
+      const defs = form.#buttons;
+      const slotCount = form.slotCount;
+      const size = Math.max(1, Math.min(slotCount, MAX_SLOTS));
+      const lang = langPackFor(player);
+      const fallbackTitle = lookupLang(lang, DEFAULT_TITLE_KEY) || "Shopkeeper";
+      const title = truncateTitle(flattenRawText(form.#titleFragments, lang) || fallbackTitle);
+      const current = sessions.get(playerId);
+
+      // 1. Seamless handoff: the screen stayed open after the last click and
+      //    the next form has the same title + size -> render in place. The
+      //    container title is readonly, so only same-title forms can reuse it.
+      if (current && current.state === "handoff" && current.container
+          && current.title === title && current.size === size
+          && containerSessions.get(current.container) === current) {
+        cancelGrace(current);
+        current.resolve = resolve;
+        current.reject = reject;
+        current.resolved = false;
+        current.canceled = false;
+        current.clicked = false;
+        current.clickFinalized = false;
+        current.lang = lang;
+        current.defs = defs;
+        current.slotCount = slotCount;
+        current.pending = [];
+        current.flushScheduled = false;
+        current.reconcileData = null;
+        current.clickResponse = null;
+        current.state = "reuse-pending";
+        const scheduled = deferVc(current, "reuse", () => {
+          if (current.state !== "reuse-pending") return;
+          if (sessions.get(playerId) !== current) return;
+          if (current.canceled || current.resolved) return;
+          ensureWiredInNormalMode();
+          const container = current.container;
+          if (!container || containerSessions.get(container) !== current) {
+            // Screen vanished while preparing: fall back to a fresh container.
+            current.container = null;
+            current.state = "pending";
+            openSession(current);
+            return;
+          }
+          current.epoch = (current.epoch || 0) + 1;
+          const plan = buildRenderPlan(current.defs, current.lang, current.size, current.slotCount);
+          current.displays.clear();
+          current.descBySlot.clear();
+          for (const entry of plan) {
+            container.setItem(entry.slot, entry.stack || undefined);
+            if (entry.stack) {
+              current.displays.set(entry.slot, entry.snapshot);
+              current.descBySlot.set(entry.slot, entry.desc);
+            }
+          }
+          current.state = "open";
+          stats.reused++;
+        }, (e) => { cleanupFailedOpen(current, e); });
+        if (!scheduled) cleanupFailedOpen(current, new Error("failed to schedule VirtualContainer reuse"));
+        return;
       }
 
-      const size = Math.max(1, Math.min(form.slotCount, MAX_SLOTS));
+      // 2. Replace any previous screen of this player.
+      if (current) {
+        cancelGrace(current);
+        const wasResolved = current.resolved;
+        current.canceled = true;
+        const prevContainer = current.container;
+        const prevTracked = !!(prevContainer && containerSessions.get(prevContainer) === current);
+        if (prevTracked) {
+          // Close the old container first; the new session opens from its
+          // virtualContainerClose event (avoids ContainerScreenOpen).
+          current.state = "closing";
+          deferVc(current, "close-prev", () => {
+            if (current.state !== "closing") return;
+            try { prevContainer.close(current.player); }
+            catch (e) { logErr("close prev failed", e, {}); }
+          });
+          scheduleCloseFallback(current);
+        } else {
+          current.state = "closed";
+          if (sessions.get(playerId) === current) sessions.delete(playerId);
+        }
+        if (!wasResolved) finishResolve(current, canceledResponse());
+      }
+
       const session = {
-        id: player.id,
+        id: playerId,
         player,
         container: null,
         size,
+        title,
+        lang,
+        defs,
+        slotCount,
         displays: new Map(),
         descBySlot: new Map(),
         pending: [],
@@ -1128,57 +1515,21 @@ export class ChestFormData {
         clickFinalized: false,
         reconcileData: null,
         clickResponse: null,
+        graceTimer: null,
+        epoch: 0,
         state: "pending",
         busy: 0,
         resolve,
         reject,
       };
-      sessions.set(player.id, session);
+      sessions.set(playerId, session);
       stats.opened++;
-
-      const scheduled = deferVc(session, "open", () => {
-        ensureWiredInNormalMode();
-        if (session.canceled || session.resolved) return;
-        const mgr = mc.world?.virtualContainerManager;
-        if (!mgr || typeof mgr.create !== "function") {
-          throw new Error("VirtualContainer API unavailable (requires @minecraft/server 2.13.0-beta)");
-        }
-        const lang = langPackFor(player);
-        const fallbackTitle = lookupLang(lang, DEFAULT_TITLE_KEY) || "Shopkeeper";
-        const title = truncateTitle(flattenRawText(form.#titleFragments, lang) || fallbackTitle);
-        const container = mgr.create({ size, title });
-        session.container = container;
-        for (let i = 0; i < size; i++) {
-          const def = form.#buttons[i];
-          if (!def) continue;
-          const stack = buildItemStack(def, lang);
-          if (!stack) continue;
-          // Keep our own snapshot for restore: the stack handed to setItem is
-          // owned by the container afterwards and may become stale once the
-          // player takes it.
-          const snapshot = cloneStack(stack) || stack;
-          const desc = describeStack(stack);
-          container.setItem(i, stack);
-          session.displays.set(i, snapshot);
-          session.descBySlot.set(i, desc);
-        }
-        if (form.slotCount > MAX_SLOTS) {
-          log("slots above 54 are not rendered", { requested: form.slotCount, rendered: size });
-        }
-        container.open(player);
-        session.state = "open";
-      }, (e) => {
-        if (sessions.get(session.id) === session) sessions.delete(session.id);
-        session.state = "failed";
-        stats.errors++;
-        notifyOpenError(player, e);
-        finishReject(session, e);
-      });
-      if (!scheduled) {
-        if (sessions.get(session.id) === session) sessions.delete(session.id);
-        session.state = "failed";
-        stats.errors++;
-        finishReject(session, new Error("failed to schedule VirtualContainer open"));
+      if (hasTrackedContainer(playerId)) {
+        // A previous container of this player is still closing: open on its close event.
+        session.state = "waiting";
+        scheduleWaitSafety(session);
+      } else {
+        openSession(session);
       }
     });
   }

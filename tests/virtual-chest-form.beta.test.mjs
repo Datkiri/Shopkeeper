@@ -6,6 +6,7 @@ import * as mc from "@minecraft/server";
 import {
   ChestFormData, initVirtualChestForm, isVirtualChestFormAvailable,
   virtualChestFormStats, closeVirtualChestForm,
+  waitForVirtualClose, wrapUiFormClass,
 } from "../virtual-container-beta/virtualChestForm.js";
 
 let pass = 0;
@@ -37,6 +38,7 @@ const calls = {
   reconcileDelayTicks: 0,
   resolveDelayTicks: 0,
   reclaimRetryTicks: [],
+  handoffGraceTicks: 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -536,32 +538,236 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
 }
 
 /* ------------------------------------------------------------------ */
-/* M. Async close: reconcile + resolve wait for virtualContainerClose  */
+/* M. Handoff: click keeps the screen open and the next form reuses it */
 /* ------------------------------------------------------------------ */
 {
+  initVirtualChestForm({ handoffGraceTicks: 50 }); // keep the screen open during this test
   clearInv();
-  const form = new ChestFormData("54").title("AsyncClose");
+  const form1 = new ChestFormData("54").title("Shop");
+  form1.button(10, "Kim cương", undefined, "minecraft:diamond", 1);
+  form1.button(20, "Ngọc", undefined, "minecraft:emerald", 1);
+  const p1 = form1.show(player);
+  flush();
+  const c1 = mc.__created.at(-1);
+  const createdBefore = mc.__created.length;
+  const d10 = c1.getItem(10).clone();
+  fireChange(c1, 10, d10, undefined);
+  inv.addItem(d10.clone());
+  flush();
+  const res1 = await p1;
+  eq("handoff: click resolves selection", res1, { canceled: false, selection: 10, inventorySlot: null });
+  eq("handoff: screen stays open after click", c1.getViewers().includes(player), true);
+  eq("handoff: session kept during grace", virtualChestFormStats().sessions, 1);
+  eq("handoff: clicked display reclaimed", invCount("minecraft:diamond"), 0);
+
+  // Next screen with the SAME title + size renders into the same container.
+  const form2 = new ChestFormData("54").title("Shop");
+  form2.button(10, "Đá", undefined, "minecraft:stone", 1);
+  form2.button(11, "Mũi tên", undefined, "minecraft:arrow", 1);
+  const p2 = form2.show(player);
+  flush();
+  eq("reuse: no new container created", mc.__created.length, createdBefore);
+  eq("reuse: same container still open", c1.getViewers().includes(player), true);
+  eq("reuse: new item rendered", c1.getItem(10)?.typeId, "minecraft:stone");
+  eq("reuse: new item name rendered", c1.getItem(10)?.nameTag, "§rĐá");
+  eq("reuse: added slot rendered", c1.getItem(11)?.typeId, "minecraft:arrow");
+  eq("reuse: stale slot cleared", c1.getItem(20), null);
+  eq("reuse: one session", virtualChestFormStats().sessions, 1);
+  ok("reuse: stats.reused incremented", virtualChestFormStats().reused >= 1, virtualChestFormStats().reused);
+  // Clicking the new screen works too.
+  const d11 = c1.getItem(11).clone();
+  fireChange(c1, 11, d11, undefined);
+  inv.addItem(d11.clone());
+  flush();
+  const res2 = await p2;
+  eq("reuse: click on reused screen resolves new selection", res2.selection, 11);
+  eq("reuse: taken arrow reclaimed", invCount("minecraft:arrow"), 0);
+  closeVirtualChestForm(player);
+  flush();
+  eq("reuse: closed at the end", virtualChestFormStats().sessions, 0);
+  initVirtualChestForm({ handoffGraceTicks: 0 });
+}
+
+/* ------------------------------------------------------------------ */
+/* N. Handoff with a different title closes old, opens new container   */
+/* ------------------------------------------------------------------ */
+{
+  initVirtualChestForm({ handoffGraceTicks: 50 });
+  const form1 = new ChestFormData("54").title("Title A");
+  form1.button(0, "A", undefined, "minecraft:diamond", 1);
+  const p1 = form1.show(player);
+  flush();
+  const c1 = mc.__created.at(-1);
+  const d0 = c1.getItem(0).clone();
+  fireChange(c1, 0, d0, undefined);
+  inv.addItem(d0.clone());
+  flush();
+  const res1 = await p1;
+  eq("retitle: first click resolves", res1.selection, 0);
+  const form2 = new ChestFormData("54").title("Title B");
+  form2.button(5, "B", undefined, "minecraft:emerald", 1);
+  const p2 = form2.show(player);
+  flush();
+  const c2 = mc.__created.at(-1);
+  ok("retitle: new container created", c2 !== c1);
+  eq("retitle: new title applied", c2.title, "Title B");
+  eq("retitle: new container open", c2.getViewers().includes(player), true);
+  eq("retitle: old container closed", c1.getViewers().length, 0);
+  eq("retitle: new item rendered", c2.getItem(5)?.typeId, "minecraft:emerald");
+  eq("retitle: one session", virtualChestFormStats().sessions, 1);
+  closeVirtualChestForm(player);
+  flush();
+  await p2;
+  initVirtualChestForm({ handoffGraceTicks: 0 });
+}
+
+/* ------------------------------------------------------------------ */
+/* O. Grace expiry closes the kept-open screen when nothing follows    */
+/* ------------------------------------------------------------------ */
+{
+  // handoffGraceTicks: 0 (suite default) -> grace timer fires in the same flush.
+  const form = new ChestFormData("54").title("Grace");
   form.button(10, "X", undefined, "minecraft:diamond", 1);
   const p = form.show(player);
   flush();
   const c = mc.__created.at(-1);
-  c.close = (pl) => { c._viewers = c._viewers.filter(x => x !== pl); return 1; }; // async close: event later
-  const display = c.getItem(10).clone();
-  let settled = null;
-  p.then((r) => { settled = r; }, (e) => { settled = e; });
-  fireChange(c, 10, display, undefined);
-  inv.addItem(display.clone()); // cursor stack refunds before the close event arrives
-  flush();
-  await Promise.resolve();
-  ok("async close: show() not resolved before close event", settled === null);
-  eq("async close: session still pending", virtualChestFormStats().sessions, 1);
-  eq("async close: reclaim waits for close event", invCount("minecraft:diamond"), 1);
-  sig.close.fire({ container: c, player, reason: "ServerClosed", items: [] });
+  const d = c.getItem(10).clone();
+  fireChange(c, 10, d, undefined);
   flush();
   const res = await p;
-  eq("async close: resolves selection after close event", res.selection, 10);
-  eq("async close: taken item reclaimed after close", invCount("minecraft:diamond"), 0);
-  eq("async close: session cleaned", virtualChestFormStats().sessions, 0);
+  eq("grace expiry: click resolves", res.selection, 10);
+  eq("grace expiry: container closed after grace", c.getViewers().length, 0);
+  eq("grace expiry: session cleaned", virtualChestFormStats().sessions, 0);
 }
 
-console.log(`PASS: ${pass} VirtualContainer ChestFormData assertions (render + click + anti-dupe + restricted-execution)`);
+/* ------------------------------------------------------------------ */
+/* P. User closing during handoff cleans up; next form opens fresh     */
+/* ------------------------------------------------------------------ */
+{
+  initVirtualChestForm({ handoffGraceTicks: 50 });
+  const form = new ChestFormData("54").title("EscDuringHandoff");
+  form.button(10, "X", undefined, "minecraft:diamond", 1);
+  const p = form.show(player);
+  flush();
+  const c = mc.__created.at(-1);
+  const d = c.getItem(10).clone();
+  fireChange(c, 10, d, undefined);
+  flush();
+  await p;
+  eq("handoff esc: screen still open", c.getViewers().includes(player), true);
+  sig.close.fire({ container: c, player, reason: "PlayerClosed", items: [] });
+  flush();
+  eq("handoff esc: session cleaned", virtualChestFormStats().sessions, 0);
+  const form2 = new ChestFormData("54").title("AfterEsc");
+  form2.button(1, "Y", undefined, "minecraft:stone", 1);
+  const p2 = form2.show(player);
+  flush();
+  const c2 = mc.__created.at(-1);
+  ok("handoff esc: fresh container opened", c2 !== c);
+  eq("handoff esc: fresh container open", c2.getViewers().includes(player), true);
+  closeVirtualChestForm(player);
+  flush();
+  await p2;
+  initVirtualChestForm({ handoffGraceTicks: 0 });
+}
+
+/* ------------------------------------------------------------------ */
+/* Q. waitForVirtualClose closes the screen before an ActionForm-like  */
+/* ------------------------------------------------------------------ */
+{
+  initVirtualChestForm({ handoffGraceTicks: 50 });
+  const form = new ChestFormData("54").title("WaitClose");
+  form.button(0, "X", undefined, "minecraft:diamond", 1);
+  const p = form.show(player);
+  flush();
+  const c = mc.__created.at(-1);
+  let released = false;
+  const w = waitForVirtualClose(player).then(() => { released = true; });
+  await Promise.resolve();
+  eq("waitForVirtualClose: not released before close event", released, false);
+  flush();
+  await w;
+  eq("waitForVirtualClose: released after close", released, true);
+  eq("waitForVirtualClose: screen closed", c.getViewers().length, 0);
+  eq("waitForVirtualClose: pending show resolved canceled", (await p).canceled, true);
+  eq("waitForVirtualClose: session cleaned", virtualChestFormStats().sessions, 0);
+  let immediate = false;
+  await waitForVirtualClose(player).then(() => { immediate = true; });
+  eq("waitForVirtualClose: immediate when no screen", immediate, true);
+  initVirtualChestForm({ handoffGraceTicks: 0 });
+}
+
+/* ------------------------------------------------------------------ */
+/* R. wrapUiFormClass delays show() until the virtual screen closed    */
+/* ------------------------------------------------------------------ */
+{
+  initVirtualChestForm({ handoffGraceTicks: 50 });
+  class FakeNativeForm {
+    constructor() { this.shown = 0; this.lastPlayer = null; }
+    show(p) { this.shown++; this.lastPlayer = p; return Promise.resolve({ canceled: false, native: true }); }
+  }
+  const WrappedForm = wrapUiFormClass(FakeNativeForm);
+  const form = new ChestFormData("54").title("BeforeAction");
+  form.button(0, "X", undefined, "minecraft:diamond", 1);
+  const p = form.show(player);
+  flush();
+  const c = mc.__created.at(-1);
+  const wrapped = new WrappedForm();
+  const wp = wrapped.show(player);
+  eq("wrapUiFormClass: native show not called while screen open", wrapped.shown, 0);
+  flush();
+  const wres = await wp;
+  eq("wrapUiFormClass: native show called after close", wrapped.shown, 1);
+  eq("wrapUiFormClass: native result passed through", wres, { canceled: false, native: true });
+  eq("wrapUiFormClass: player forwarded", wrapped.lastPlayer, player);
+  eq("wrapUiFormClass: screen closed", c.getViewers().length, 0);
+  eq("wrapUiFormClass: pending chest form canceled", (await p).canceled, true);
+  initVirtualChestForm({ handoffGraceTicks: 0 });
+}
+
+/* ------------------------------------------------------------------ */
+/* S. Stray click during handoff is restored/reconciled, no 2nd click  */
+/* ------------------------------------------------------------------ */
+{
+  initVirtualChestForm({ handoffGraceTicks: 50 });
+  clearInv();
+  const form1 = new ChestFormData("54").title("Stray");
+  form1.button(10, "Kim cương", undefined, "minecraft:diamond", 1);
+  form1.button(20, "Ngọc", undefined, "minecraft:emerald", 1);
+  const p1 = form1.show(player);
+  flush();
+  const c = mc.__created.at(-1);
+  const d10 = c.getItem(10).clone();
+  fireChange(c, 10, d10, undefined);
+  flush();
+  const r1 = await p1;
+  eq("stray: first click resolved", r1.selection, 10);
+  eq("stray: screen kept open", c.getViewers().includes(player), true);
+  // Second stray click while the screen is in handoff (still open).
+  const d20 = c.getItem(20).clone();
+  fireChange(c, 20, d20, undefined);
+  inv.addItem(d20.clone());
+  flush();
+  eq("stray: slot restored during handoff", c.getItem(20)?.typeId, "minecraft:emerald");
+  eq("stray: stray take reclaimed", invCount("minecraft:emerald"), 0);
+  eq("stray: still one session", virtualChestFormStats().sessions, 1);
+  // The next form reuses the kept-open screen and accepts clicks normally.
+  const form2 = new ChestFormData("54").title("Stray");
+  form2.button(10, "Đá", undefined, "minecraft:stone", 1);
+  const p2 = form2.show(player);
+  flush();
+  eq("stray: reused screen rendered", c.getItem(10)?.typeId, "minecraft:stone");
+  const dStone = c.getItem(10).clone();
+  fireChange(c, 10, dStone, undefined);
+  inv.addItem(dStone.clone());
+  flush();
+  const r2 = await p2;
+  eq("stray: real click on reused form resolves", r2.selection, 10);
+  eq("stray: taken stone reclaimed", invCount("minecraft:stone"), 0);
+  closeVirtualChestForm(player);
+  flush();
+  eq("stray: session cleaned", virtualChestFormStats().sessions, 0);
+  initVirtualChestForm({ handoffGraceTicks: 0 });
+}
+
+console.log(`PASS: ${pass} VirtualContainer ChestFormData assertions (render + click + anti-dupe + handoff reuse + restricted-execution)`);
