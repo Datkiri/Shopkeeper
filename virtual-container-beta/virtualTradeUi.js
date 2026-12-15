@@ -372,6 +372,16 @@ function displayItemFor(session, player, entry) {
     const item = deps.getSellItem(player, session.rootName, entry.node);
     if (!item) return undefined;
     const copy = item.clone ? item.clone() : item;
+    // Bedrock beta clone có thể thả custom nameTag/lore: lấy lại từ source trước
+    // khi decorateDisplay chỉ định dạng (thêm §r), không tự bổ sung tên/lore.
+    try {
+      const srcName = item.nameTag;
+      if (typeof srcName === "string" && srcName.length) copy.nameTag = srcName;
+    } catch (_) {}
+    try {
+      const srcLore = item.getLore?.();
+      if (Array.isArray(srcLore) && srcLore.length) copy.setLore([...srcLore]);
+    } catch (_) {}
     return decorateDisplay(copy);
   } catch (e) {
     log("read sell item failed", { error: errText(e) });

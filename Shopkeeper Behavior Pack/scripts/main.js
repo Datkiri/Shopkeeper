@@ -2179,7 +2179,9 @@ function promptDailyOrderDelivery(player, shopName, expectedOrderId, expectedDat
 	const form = new ModalFormData().title({ translate: "shopkeeper.daily.order.title" })
 		.textField({ translate: "shopkeeper.daily.order.amount.prompt" }, "1", { defaultValue: "1" });
 	_guardForm(form.show(player).then(res => {
-		if (!isPlayerValid(player) || res.canceled) return;
+		if (!isPlayerValid(player)) return;
+		// Cancel = tro ve board (UI truoc), khong mo lai modal.
+		if (res.canceled) return openDailyOrderBoard(player, shopName);
 		const amount = Number(res.formValues?.[0]);
 		if (!Number.isInteger(amount) || amount < 1) {
 			sendTitle(player, "shopkeeper.daily.order.amount.invalid");
@@ -2953,7 +2955,7 @@ function createCategory_AF(player, rootName, parentLink, kind = "category") {
 		.toggle({ translate: "shopkeeper.folder.create.glint.label" }, { defaultValue: false })
 		.show(player)
 		.then(res => {
-			if (res.canceled) return;  // ActionForm edition: X = dong im lang
+			if (res.canceled) return folderUi(player, rootName, parentLink);
 			const displayName = res.formValues[0] || defName;
 			const subName = res.formValues[1] || "";
 			const texture = res.formValues[2] || defTex;
@@ -5222,7 +5224,7 @@ function setting_AF(player, tradeNode, rootName, link) {
 				{ defaultValueIndex: Math.max(0, ingredients.findIndex(entry => entry.slot === node.dailyOrderIngredientSlot)) })
 			.show(player).then(pick => {
 				if (!player.hasTag("admin")) return;
-				if (pick.canceled) return;   // ActionForm edition: cancel = dong im lang
+				if (pick.canceled) return back();
 				const latestRoot = loadTradeRoot(rootName);
 				const latest = (getNode(latestRoot, link)?.children || []).find(child => child?.namespace === tradeNode.namespace);
 				if (latest && ingredients[pick.formValues[0]]) {
@@ -5652,7 +5654,7 @@ function craftMultiple(player, storageName, sellItem, ingredients, inventory, ro
 		.show(player)
 		.then(res => {
 			if (!isPlayerValid(player)) return;
-			if (res.canceled) return;  // ActionForm edition: X = dong im lang
+			if (res.canceled) { enhancedTradeUi(player, rootName, tradeNode, link); return; }
 			const amount = Number(res.formValues[0]);
 			if (!Number.isInteger(amount) || amount <= 0 || amount > maxPossible) {
 				sendTitle(player, "shopkeeper.craft.amount.invalid", [String(maxPossible)]);
@@ -6674,8 +6676,8 @@ function shopManagerUi_AF(player, page = 0, query = "", onBack = () => toolMenuU
 				_guardForm(new ModalFormData().title({ translate: "shopkeeper.policy.search" })
 					.textField({ translate: "shopkeeper.policy.search" }, "", { defaultValue: query })
 					.show(player).then(answer => {
-						// Cancel = dong im lang (khong mo lai danh sach).
-						if (answer.canceled) return;
+						// Cancel = tro ve danh sach (UI truoc), khong mo lai modal.
+						if (answer.canceled) return shopManagerUi(player, page, query, onBack);
 						shopManagerUi(player, 0, String(answer.formValues[0] || ""), returnToPreviousList);
 					}), "shopManagerSearch");
 				return;
@@ -6866,7 +6868,8 @@ function openStoragePage_AF(player, storageName, page, searchKey, onBack = () =>
 	}
 	mc.system.run(() => {
 		_guardForm(form.show(player).then(res => {
-			if (res.canceled) return;
+			// Cancel = tro ve UI truoc (onBack), khong mo lai modal.
+			if (res.canceled) return onBack();
 			if (res.selection === undefined) return;
 			const selected = res.selection;
 			if (selected === 47) return onBack();
@@ -6884,8 +6887,8 @@ function openStoragePage_AF(player, storageName, page, searchKey, onBack = () =>
 					.textField({ translate: "shopkeeper.search.input.label" }, "", { defaultValue: searchKey ?? "" });
 				mc.system.run(() => {
 					_guardForm(modal.show(player).then(r => {
-						// Cancel = dong im lang (khong mo lai trang cu).
-						if (r.canceled) return;
+						// Cancel = tro ve trang (UI truoc), khong mo lai modal.
+						if (r.canceled) return openStoragePage(player, storageName, page, searchKey, onBack);
 						const newKey = r.formValues[0] ?? "";
 						openStoragePage(player, storageName, 0, newKey, () => openStoragePage(player, storageName, page, searchKey, onBack));
 					}), "storageSearch");
@@ -6995,7 +6998,8 @@ function openStoragePage_Chest(player, storageName, page, searchKey, onBack = ()
 	}
 	mc.system.run(() => {
 		_guardForm(form.show(player).then(res => {
-			if (res.canceled) return;
+			// Cancel = tro ve UI truoc (onBack), khong mo lai modal.
+			if (res.canceled) return onBack();
 			if (res.selection === undefined) return;
 			const selected = res.selection;
 			if (selected === 47) return onBack();
@@ -7152,7 +7156,8 @@ function editFolderProperties_AF(player, rootName, link) {
 		.toggle({ translate: "shopkeeper.folder.properties.glint.label" }, { defaultValue: glintVal })
 		.show(player)
 		.then(res => {
-			if (res.canceled) return;
+			// Cancel = tro ve folder (UI truoc), khong mo lai modal.
+			if (res.canceled) return folderUi(player, rootName, link);
 			const newName = res.formValues?.[0] ?? "";
 			const newSub = res.formValues?.[1] ?? "";
 			const newTex = res.formValues?.[2] ?? "minecraft:chest";
@@ -7184,7 +7189,8 @@ function editFolderProperties_Chest(player, rootName, link) {
 		.toggle({ translate: "shopkeeper.folder.properties.glint.label" }, { defaultValue: glintVal })
 		.show(player)
 		.then(res => {
-			if (res.canceled) return;
+			// Cancel = tro ve folder (UI truoc), khong mo lai modal.
+			if (res.canceled) return folderUi(player, rootName, link);
 			const newName = res.formValues?.[0] ?? "";
 			const newSub = res.formValues?.[1] ?? "";
 			const newTex = res.formValues?.[2] ?? "minecraft:chest";

@@ -471,7 +471,15 @@ function sameKey(a, b) {
 
 function cloneStack(stack) {
   if (!stack) return null;
-  try { return stack.clone ? stack.clone() : stack; } catch (_) { return null; }
+  try {
+    const copy = stack.clone ? stack.clone() : stack;
+    // Beta clone may drop custom nameTag/lore: re-apply from the source
+    // (idempotent when the clone already preserved them) so restored display
+    // buttons never lose their name/lore.
+    try { const nt = stack.nameTag; if (typeof nt === "string" && nt.length) copy.nameTag = nt; } catch (_) {}
+    try { const lo = stack.getLore?.(); if (Array.isArray(lo) && lo.length) copy.setLore([...lo]); } catch (_) {}
+    return copy;
+  } catch (_) { return null; }
 }
 
 function cloneEventStack(stack) {
@@ -1172,12 +1180,37 @@ function handleClose(ev) {
       return;
     }
     if (session.clicked || session.resolved) {
+      // Click already settled: only reconcile anything still pending, then
+      // close without letting the taken display item leak into the player bag.
+      if (session.pending && session.pending.length) {
+        const player = session.player;
+        const events = session.pending.splice(0);
+        mc.system.run(() => {
+          const { takenGroups, placedList } = aggregateEvents(events);
+          ensureBaselines(player, takenGroups);
+          reconcileAll(player, takenGroups, placedList);
+          clearCursor(player);
+        });
+      }
       session.state = "closed";
       if (playerId && sessions.get(playerId) === session) sessions.delete(playerId);
       afterScreenFreed(playerId);
       return;
     }
     // Player closed the screen (Esc / death / leave / UserBusy ...).
+    // If a click was taken but never flushed (screen closed before the
+    // deferred process-click ran), reclaim taken / return placed so the
+    // taken display item is not duplicated into the player's inventory.
+    if (session.pending && session.pending.length) {
+      const player = session.player;
+      const events = session.pending.splice(0);
+      mc.system.run(() => {
+        const { takenGroups, placedList } = aggregateEvents(events);
+        ensureBaselines(player, takenGroups);
+        reconcileAll(player, takenGroups, placedList);
+        clearCursor(player);
+      });
+    }
     session.state = "closed";
     session.canceled = true;
     if (playerId && sessions.get(playerId) === session) sessions.delete(playerId);
