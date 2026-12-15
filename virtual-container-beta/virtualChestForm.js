@@ -23,11 +23,16 @@
  *     4. the show() promise resolves with { canceled:false, selection:slot }
  *        while the container screen STAYS OPEN (state "handoff").
  *   The caller's `.then` builds the next screen and calls form.show(player):
- *     - same title + size  -> the same container is re-rendered in place
- *       (no close, no reopen, no flicker between screens),
- *     - different title/size, an ActionForm/ModalForm (see waitForVirtualClose)
- *       or no next form within handoffGraceTicks -> the kept-open screen is
- *       closed in the background, and any waiting screen opens as soon as the
+ *     - ANY next ChestFormData (any title, any size <= container size) is
+ *       rendered INTO THE SAME container — the screen is NEVER closed between
+ *       Chest UI screens (no close, no reopen, no flicker), whether the last
+ *       action was a click (state handoff) or a programmatic re-open (state
+ *       open). `container.title` is documented readonly; a best-effort
+ *       assignment is attempted so the heading follows the new screen when
+ *       the runtime allows it.
+ *     - An ActionForm/ModalForm (see waitForVirtualClose) or no next form
+ *       within handoffGraceTicks -> the kept-open screen is closed in the
+ *       background, and any waiting screen opens as soon as the
  *       virtualContainerClose event arrives.
  *   Player closing the screen resolves { canceled:true }.
  *
@@ -59,7 +64,7 @@ const DEFAULT_RECONCILE_DELAY = 1;    // ticks after the close event
 const DEFAULT_RESOLVE_DELAY = 4;      // ticks before caller opens the next UI
 const DEFAULT_RECLAIM_RETRY_TICKS = [5, 15]; // extra reclaim passes after close
 const DEFAULT_CLOSE_TIMEOUT_TICKS = 40;      // fallback if close event never arrives
-const DEFAULT_HANDOFF_GRACE_TICKS = 4;       // keep the screen open for the next virtual form (2 system.run hops + margin)
+const DEFAULT_HANDOFF_GRACE_TICKS = 20;      // keep the screen open for the next virtual form (async handlers may take a few ticks)
 const MAX_LORE_LINES = 30;
 
 /** Same size table as extensions/constants.js CHEST_UI_SIZES (kept local so
@@ -1055,8 +1060,8 @@ function buildRenderPlan(defs, lang, size, slotCount) {
     // by the container afterwards and may become stale once the player takes it.
     plan.push({ slot: i, stack, snapshot: cloneStack(stack) || stack, desc: describeStack(stack) });
   }
-  if (slotCount > MAX_SLOTS) {
-    log("slots above 54 are not rendered", { requested: slotCount, rendered: size });
+  if (slotCount > MAX_SLOTS || slotCount > size) {
+    log("slots above the container size are not rendered", { requested: slotCount, rendered: size });
   }
   return plan;
 }
@@ -1420,24 +1425,29 @@ export class ChestFormData {
       const title = truncateTitle(flattenRawText(form.#titleFragments, lang) || fallbackTitle);
       const current = sessions.get(playerId);
 
-      // 1. Seamless handoff: the screen stayed open after the last click and
-      //    the next form has the same title + size -> render in place. The
-      //    container title is readonly, so only same-title forms can reuse it.
-      if (current && current.state === "handoff" && current.container
-          && current.title === title && current.size === size
-          && containerSessions.get(current.container) === current) {
+      // 1. Seamless reuse: the player already has a tracked container screen.
+      //    EVERY new ChestFormData is rendered into the SAME container — the
+      //    screen is never closed between Chest UI screens (click handoff or
+      //    programmatic re-open), even when the title differs (title is
+      //    readonly; assignment is attempted and a failure is harmless).
+      const reusable = !!current && current.container
+        && (current.state === "handoff" || current.state === "open" || current.state === "reuse-pending")
+        && size <= current.size
+        && containerSessions.get(current.container) === current;
+      if (reusable) {
         cancelGrace(current);
+        // A still-pending show() of the replaced screen resolves canceled.
+        if (!current.resolved) finishResolve(current, canceledResponse());
         current.resolve = resolve;
         current.reject = reject;
         current.resolved = false;
         current.canceled = false;
         current.clicked = false;
         current.clickFinalized = false;
+        current.title = title;
         current.lang = lang;
         current.defs = defs;
         current.slotCount = slotCount;
-        current.pending = [];
-        current.flushScheduled = false;
         current.reconcileData = null;
         current.clickResponse = null;
         current.state = "reuse-pending";
@@ -1453,6 +1463,12 @@ export class ChestFormData {
             current.state = "pending";
             openSession(current);
             return;
+          }
+          // Best-effort heading update: `title` is typed readonly, so this may
+          // throw or be ignored; the screen must stay open either way.
+          if (container.title !== current.title) {
+            try { container.title = current.title; }
+            catch (e) { log("title is readonly; keeping previous heading", { error: errText(e) }); }
           }
           current.epoch = (current.epoch || 0) + 1;
           const plan = buildRenderPlan(current.defs, current.lang, current.size, current.slotCount);

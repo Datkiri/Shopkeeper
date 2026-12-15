@@ -434,18 +434,25 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   eq("playerLeave cleans session", virtualChestFormStats().sessions, 0);
 }
 {
-  // Replacing a screen resolves the previous one canceled and closes it.
+  // A programmatic re-open (show without click) reuses the open container too:
+  // the previous promise resolves canceled, the screen never closes.
   const formA = new ChestFormData("54").title("A");
+  formA.button(0, "A", undefined, "minecraft:diamond", 1);
   const pA = formA.show(player);
   flush();
   const cA = mc.__created.at(-1);
+  const createdBefore = mc.__created.length;
   const formB = new ChestFormData("54").title("B");
+  formB.button(5, "B", undefined, "minecraft:emerald", 1);
   const pB = formB.show(player);
   flush();
   const cB = mc.__created.at(-1);
   eq("replace: previous resolves canceled", (await pA).canceled, true);
-  eq("replace: previous container closed", cA.getViewers().length, 0);
-  ok("replace: new container open", cB.getViewers().includes(player));
+  ok("replace: same container reused (never closed)", cB === cA);
+  eq("replace: no new container created", mc.__created.length, createdBefore);
+  eq("replace: container stays open", cA.getViewers().includes(player), true);
+  eq("replace: new content rendered", cA.getItem(5)?.typeId, "minecraft:emerald");
+  eq("replace: old content cleared", cA.getItem(0), null);
   eq("replace: still one session", virtualChestFormStats().sessions, 1);
   closeVirtualChestForm(player);
   flush();
@@ -589,7 +596,8 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
 }
 
 /* ------------------------------------------------------------------ */
-/* N. Handoff with a different title closes old, opens new container   */
+/* N. Handoff with a different title reuses the SAME container (never  */
+/*    closes the screen); title is updated when the runtime allows it  */
 /* ------------------------------------------------------------------ */
 {
   initVirtualChestForm({ handoffGraceTicks: 50 });
@@ -598,6 +606,8 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   const p1 = form1.show(player);
   flush();
   const c1 = mc.__created.at(-1);
+  const createdBefore = mc.__created.length;
+  const reusedBefore = virtualChestFormStats().reused;
   const d0 = c1.getItem(0).clone();
   fireChange(c1, 0, d0, undefined);
   inv.addItem(d0.clone());
@@ -609,12 +619,47 @@ eq("no sessions yet", virtualChestFormStats().sessions, 0);
   const p2 = form2.show(player);
   flush();
   const c2 = mc.__created.at(-1);
-  ok("retitle: new container created", c2 !== c1);
-  eq("retitle: new title applied", c2.title, "Title B");
-  eq("retitle: new container open", c2.getViewers().includes(player), true);
-  eq("retitle: old container closed", c1.getViewers().length, 0);
-  eq("retitle: new item rendered", c2.getItem(5)?.typeId, "minecraft:emerald");
+  ok("retitle: same container reused (no close)", c2 === c1);
+  eq("retitle: no new container created", mc.__created.length, createdBefore);
+  eq("retitle: screen never closed", c1.getViewers().includes(player), true);
+  eq("retitle: title updated when writable", c1.title, "Title B");
+  eq("retitle: new item rendered", c1.getItem(5)?.typeId, "minecraft:emerald");
+  eq("retitle: old item cleared", c1.getItem(0), null);
   eq("retitle: one session", virtualChestFormStats().sessions, 1);
+  eq("retitle: reused counter incremented", virtualChestFormStats().reused, reusedBefore + 1);
+  closeVirtualChestForm(player);
+  flush();
+  await p2;
+  initVirtualChestForm({ handoffGraceTicks: 0 });
+}
+
+/* ------------------------------------------------------------------ */
+/* N2. Readonly title (real API): screen still stays open and renders  */
+/*     the new items; only the heading keeps the old text              */
+/* ------------------------------------------------------------------ */
+{
+  initVirtualChestForm({ handoffGraceTicks: 50 });
+  const form1 = new ChestFormData("54").title("Readonly A");
+  form1.button(0, "A", undefined, "minecraft:diamond", 1);
+  const p1 = form1.show(player);
+  flush();
+  const c1 = mc.__created.at(-1);
+  Object.defineProperty(c1, "title", { value: "Readonly A", writable: false, configurable: true });
+  const d0 = c1.getItem(0).clone();
+  fireChange(c1, 0, d0, undefined);
+  flush();
+  await p1;
+  const createdBefore = mc.__created.length;
+  const form2 = new ChestFormData("54").title("Readonly B");
+  form2.button(3, "B", undefined, "minecraft:stone", 1);
+  const p2 = form2.show(player);
+  flush();
+  eq("readonly title: no new container created", mc.__created.length, createdBefore);
+  eq("readonly title: screen stays open", c1.getViewers().includes(player), true);
+  eq("readonly title: heading keeps old text", c1.title, "Readonly A");
+  eq("readonly title: new item rendered", c1.getItem(3)?.typeId, "minecraft:stone");
+  eq("readonly title: old item cleared", c1.getItem(0), null);
+  eq("readonly title: one session", virtualChestFormStats().sessions, 1);
   closeVirtualChestForm(player);
   flush();
   await p2;

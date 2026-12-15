@@ -209,11 +209,11 @@ fs.writeFileSync(mainPath, mainEol === "\r\n" ? main.replace(/\n/g, "\r\n") : ma
 // 3. manifests — bump engine + beta dependencies.
 const bpManifestPath = path.join(wBP, "manifest.json");
 const bpMan = JSON.parse(fs.readFileSync(bpManifestPath, "utf8"));
-bpMan.header.version = [1, 5, 0];
+bpMan.header.version = [1, 5, 1];
 bpMan.header.min_engine_version = [1, 26, 70];
 bpMan.header.name = "§l§aShopkeeper MCPE §e[BETA VirtualContainer]";
 bpMan.header.description = "§l§b©Datkiri001 §7— beta UI thử nghiệm (1.26.70 preview + Beta APIs)";
-for (const m of bpMan.modules) m.version = [1, 5, 0];
+for (const m of bpMan.modules) m.version = [1, 5, 1];
 bpMan.dependencies = bpMan.dependencies.map(d => {
   if (d.module_name === "@minecraft/server") return { ...d, version: SERVER_BETA };
   if (d.module_name === "@minecraft/server-ui") return { ...d, version: UI_BETA };
@@ -227,7 +227,7 @@ rpMan.header.version = [1, 6, 0];
 rpMan.header.min_engine_version = [1, 26, 70];
 rpMan.header.name = "§l§aShopkeeper MCPE §e[BETA]";
 for (const m of rpMan.modules) m.version = [1, 6, 0];
-rpMan.dependencies = rpMan.dependencies.map(d => ({ ...d, version: [1, 5, 0] }));
+rpMan.dependencies = rpMan.dependencies.map(d => ({ ...d, version: [1, 5, 1] }));
 fs.writeFileSync(rpManifestPath, JSON.stringify(rpMan, null, "\t") + "\n");
 
 // 4. zip — tự ghi ZIP bằng zlib thay vì gọi binary `zip`, để build chạy được
